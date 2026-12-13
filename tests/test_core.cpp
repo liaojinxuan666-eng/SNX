@@ -1,5 +1,6 @@
 #include "switch_nce/guest_thread.hpp"
 #include "switch_nce/nce_runtime.hpp"
+#include "switch_nce/nce_demo.hpp"
 #include "switch_nce/vk_renderer.hpp"
 #include "switch_nce/vk/maxwell_to_vk.hpp"
 #include "switch_nce/vk/shader_recompiler_bridge.hpp"
@@ -126,12 +127,58 @@ void TestMilestone2CachesAndShaders() {
     std::cout << "[PASS] TestMilestone2CachesAndShaders (BufferCache GC + BlockLinear GOB + SNXSC01 disk cache)\n";
 }
 
+
+void TestMilestone3Arm64NceDemoAndFramebuffer() {
+    using namespace switch_nce;
+
+    // 1. Verify LR-preserving B/B branch island rewriting on NceDemo self-test payload
+    const auto code = NceDemo::BuildArm64SelfTestCode();
+    DualMappedJitRegion jit;
+    std::string err;
+    assert(jit.Allocate(64 * 1024, &err));
+    std::memcpy(jit.RwBase(), code.data(), code.size() * sizeof(u32));
+
+    NceTrampolineTargets targets{0x11110000ULL, 0x22220000ULL, 0x33330000ULL};
+    RewriteStats stats{};
+    assert(Arm64Rewriter::RewriteTextInPlace(
+        jit.RwBase(), 0, code.size() * sizeof(u32), 16 * 1024, 32 * 1024, targets, stats, &err));
+    assert(stats.svc_patched == 2);
+    assert(stats.tpidrro_patched == 1);
+    assert(stats.cntfrq_patched == 1);
+    assert(stats.cntpct_patched == 1);
+
+    // Check that patched instructions use unconditional B (top 6 bits = 000101 -> 0x14000000), preserving LR
+    u32 patched_tpidr = 0;
+    std::memcpy(&patched_tpidr, jit.RwBase() + 3 * sizeof(u32), sizeof(u32));
+    assert((patched_tpidr & 0xFC000000u) == 0x14000000u);
+
+    // 2. Verify interactive 720p framebuffer generation + VulkanRenderer PresentFramebuffer + TrimMemory
+    std::vector<u8> fb(1280 * 720 * 4, 0);
+    NceDemoState demo{};
+    demo.nce_verified = true;
+    NceDemo::RenderFramebuffer(fb.data(), 1280, 720, (1ULL << 0) | (1ULL << 14), demo);
+    assert(demo.cursor_x > 640.0f);
+    assert(fb[1] == 211 && fb[3] == 255); // Green verified top bar
+
+    VulkanRenderer vr;
+    VulkanRendererConfig cfg{};
+    cfg.icd_dylib_path = "libvulkan_kosmickrisp.dylib";
+    assert(vr.Initialize(cfg, &err));
+    assert(vr.PresentFramebuffer(fb.data(), 1280, 720));
+    assert(vr.PresentedFrames() == 1);
+    vr.TrimMemory();
+    vr.Shutdown();
+
+    std::cout << "[PASS] TestMilestone3Arm64NceDemoAndFramebuffer (LR-safe B/B rewrite + 720p Blit + TrimMemory)\n";
+}
+
 } // namespace
 
 int main() {
     TestArm64NceAndGuestThread();
     TestVulkanPresentAndFallback();
     TestMilestone2CachesAndShaders();
-    std::cout << "All SNX Milestone 2 tests passed!\n";
+    TestMilestone3Arm64NceDemoAndFramebuffer();
+    std::cout << "All SNX Milestone 3 tests passed!\n";
     return 0;
 }

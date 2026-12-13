@@ -21,8 +21,10 @@ constexpr u32 kMrsTpidrroEl0 = 0xD53BD060u;
 constexpr u32 kMrsCntfrqEl0  = 0xD53BE000u;
 constexpr u32 kMrsCntpctEl0  = 0xD53BE020u;
 
-u32 EncodeBl(s64 byte_offset) {
-    return 0x94000000u | static_cast<u32>((byte_offset >> 2) & 0x03FFFFFF);
+// Unconditional PC-relative branch B imm26 (±128 MB) — does NOT clobber x30 (LR),
+// so leaf guest functions like `svc #0x21; ret` or `mrs x0, tpidrro_el0; ret` work safely.
+u32 EncodeB(s64 byte_offset) {
+    return 0x14000000u | static_cast<u32>((byte_offset >> 2) & 0x03FFFFFF);
 }
 u32 EncodeMovz(u8 rd, u16 imm16, u8 shift) {
     return 0xD2800000u | (static_cast<u32>((shift / 16) & 3) << 21) | (static_cast<u32>(imm16) << 5) | (rd & 31);
@@ -32,7 +34,6 @@ u32 EncodeMovk(u8 rd, u16 imm16, u8 shift) {
 }
 u32 EncodeBlr(u8 rn) { return 0xD63F0000u | (static_cast<u32>(rn & 31) << 5); }
 u32 EncodeMovReg(u8 rd, u8 rm) { return 0xAA0003E0u | (static_cast<u32>(rm & 31) << 16) | (rd & 31); }
-u32 EncodeRet() { return 0xD65F03C0u; }
 u32 EncodeStpPre(u8 rt1, u8 rt2, s32 imm_bytes) {
     const u32 imm7 = static_cast<u32>((imm_bytes / 8) & 0x7F);
     return 0xA9800000u | (imm7 << 15) | (static_cast<u32>(rt2 & 31) << 10) | (31u << 5) | (rt1 & 31);
@@ -40,6 +41,10 @@ u32 EncodeStpPre(u8 rt1, u8 rt2, s32 imm_bytes) {
 u32 EncodeLdpPost(u8 rt1, u8 rt2, s32 imm_bytes) {
     const u32 imm7 = static_cast<u32>((imm_bytes / 8) & 0x7F);
     return 0xA8C00000u | (imm7 << 15) | (static_cast<u32>(rt2 & 31) << 10) | (31u << 5) | (rt1 & 31);
+}
+u32 EncodeStrSpImm(u8 rt, u16 byte_offset) {
+    const u32 imm12 = static_cast<u32>((byte_offset / 8) & 0xFFFu);
+    return 0xF9000000u | (imm12 << 10) | (31u << 5) | (rt & 31);
 }
 u32 EncodeAddSpImm(u8 rd, u16 imm12) {
     return 0x91000000u | (static_cast<u32>(imm12 & 0xFFFu) << 10) | (31u << 5) | (rd & 31);
@@ -50,6 +55,39 @@ void EmitLoadImm64(std::vector<u32>& code, u8 rd, u64 value) {
     code.push_back(EncodeMovk(rd, static_cast<u16>((value >> 16) & 0xFFFFu), 16));
     code.push_back(EncodeMovk(rd, static_cast<u16>((value >> 32) & 0xFFFFu), 32));
     code.push_back(EncodeMovk(rd, static_cast<u16>((value >> 48) & 0xFFFFu), 48));
+}
+
+// Saves all AAPCS64 caller-saved GPRs + FP/LR (176 bytes, 16-byte aligned):
+// SP+0..63   : x0..x7
+// SP+64..143 : x8..x17
+// SP+144..159: x18, xzr (padding)
+// SP+160..175: x29, x30
+void EmitSaveCallerRegs(std::vector<u32>& stub) {
+    stub.push_back(EncodeStpPre(29, 30, -16));
+    stub.push_back(EncodeStpPre(18, 31, -16));
+    stub.push_back(EncodeStpPre(16, 17, -16));
+    stub.push_back(EncodeStpPre(14, 15, -16));
+    stub.push_back(EncodeStpPre(12, 13, -16));
+    stub.push_back(EncodeStpPre(10, 11, -16));
+    stub.push_back(EncodeStpPre(8,  9,  -16));
+    stub.push_back(EncodeStpPre(6,  7,  -16));
+    stub.push_back(EncodeStpPre(4,  5,  -16));
+    stub.push_back(EncodeStpPre(2,  3,  -16));
+    stub.push_back(EncodeStpPre(0,  1,  -16));
+}
+
+void EmitRestoreCallerRegs(std::vector<u32>& stub) {
+    stub.push_back(EncodeLdpPost(0,  1,  16));
+    stub.push_back(EncodeLdpPost(2,  3,  16));
+    stub.push_back(EncodeLdpPost(4,  5,  16));
+    stub.push_back(EncodeLdpPost(6,  7,  16));
+    stub.push_back(EncodeLdpPost(8,  9,  16));
+    stub.push_back(EncodeLdpPost(10, 11, 16));
+    stub.push_back(EncodeLdpPost(12, 13, 16));
+    stub.push_back(EncodeLdpPost(14, 15, 16));
+    stub.push_back(EncodeLdpPost(16, 17, 16));
+    stub.push_back(EncodeLdpPost(18, 31, 16));
+    stub.push_back(EncodeLdpPost(29, 30, 16));
 }
 
 } // namespace
@@ -154,15 +192,23 @@ bool Arm64Rewriter::RewriteTextInPlace(
     out_stats = RewriteStats{};
     std::size_t cursor = 0;
 
-    auto emit = [&](const std::vector<u32>& stub, std::size_t& out_off) -> bool {
+    auto emit_and_link = [&](std::vector<u32>& stub, std::size_t insn_off) -> bool {
+        const std::size_t stub_off = trampoline_offset + cursor;
+        // Append B back to (insn_off + 4) without touching LR (x30)
+        const std::size_t return_branch_off = stub_off + stub.size() * sizeof(u32);
+        const s64 back_delta = static_cast<s64>(insn_off + 4) - static_cast<s64>(return_branch_off);
+        stub.push_back(EncodeB(back_delta));
+
         const std::size_t bytes = stub.size() * sizeof(u32);
         if (cursor + bytes > trampoline_capacity) {
             if (err) *err = "Branch-island trampoline exhausted";
             return false;
         }
-        out_off = trampoline_offset + cursor;
-        std::memcpy(rw_base + out_off, stub.data(), bytes);
+        std::memcpy(rw_base + stub_off, stub.data(), bytes);
         cursor += bytes;
+
+        const u32 fwd = EncodeB(static_cast<s64>(stub_off) - static_cast<s64>(insn_off));
+        std::memcpy(rw_base + insn_off, &fwd, sizeof(u32));
         return true;
     };
 
@@ -174,73 +220,50 @@ bool Arm64Rewriter::RewriteTextInPlace(
 
         if ((insn & kSvcMask) == kSvcMatch) {
             const u16 svc_id = static_cast<u16>((insn >> 5) & 0xFFFFu);
-            std::vector<u32> stub = {
-                EncodeStpPre(29, 30, -16),
-                EncodeStpPre(6, 7, -16),
-                EncodeStpPre(4, 5, -16),
-                EncodeStpPre(2, 3, -16),
-                EncodeStpPre(0, 1, -16),
-                EncodeMovz(0, svc_id, 0),
-                EncodeAddSpImm(1, 0),
-            };
+            std::vector<u32> stub;
+            EmitSaveCallerRegs(stub);
+            stub.push_back(EncodeMovz(0, svc_id, 0));
+            stub.push_back(EncodeAddSpImm(1, 0)); // x1 = &saved_x0_x7[0]
             EmitLoadImm64(stub, 16, targets.svc_dispatch_fn);
             stub.push_back(EncodeBlr(16));
-            stub.push_back(EncodeLdpPost(0, 1, 16));
-            stub.push_back(EncodeLdpPost(2, 3, 16));
-            stub.push_back(EncodeLdpPost(4, 5, 16));
-            stub.push_back(EncodeLdpPost(6, 7, 16));
-            stub.push_back(EncodeLdpPost(29, 30, 16));
-            stub.push_back(EncodeRet());
-
-            std::size_t stub_off = 0;
-            if (!emit(stub, stub_off)) return false;
-            const u32 bl = EncodeBl(static_cast<s64>(stub_off) - static_cast<s64>(insn_off));
-            std::memcpy(rw_base + insn_off, &bl, sizeof(u32));
+            EmitRestoreCallerRegs(stub);
+            if (!emit_and_link(stub, insn_off)) return false;
             ++out_stats.svc_patched;
         } else if ((insn & kMrsRegMask) == kMrsTpidrroEl0) {
             const u8 rt = static_cast<u8>(insn & 31);
             std::vector<u32> stub;
-            stub.push_back(EncodeStpPre(29, 30, -16));
-            if (rt != 0) stub.push_back(EncodeStpPre(0, 1, -16));
+            EmitSaveCallerRegs(stub);
             EmitLoadImm64(stub, 16, targets.tls_read_fn);
             stub.push_back(EncodeBlr(16));
-            if (rt != 0 && rt != 31) stub.push_back(EncodeMovReg(rt, 0));
-            if (rt != 0) stub.push_back(EncodeLdpPost(0, 1, 16));
-            stub.push_back(EncodeLdpPost(29, 30, 16));
-            stub.push_back(EncodeRet());
-
-            std::size_t stub_off = 0;
-            if (!emit(stub, stub_off)) return false;
-            const u32 bl = EncodeBl(static_cast<s64>(stub_off) - static_cast<s64>(insn_off));
-            std::memcpy(rw_base + insn_off, &bl, sizeof(u32));
+            if (rt < 19) {
+                stub.push_back(EncodeStrSpImm(0, static_cast<u16>(rt * 8)));
+            } else if (rt != 31) {
+                stub.push_back(EncodeMovReg(rt, 0));
+            }
+            EmitRestoreCallerRegs(stub);
+            if (!emit_and_link(stub, insn_off)) return false;
             ++out_stats.tpidrro_patched;
         } else if ((insn & kMrsRegMask) == kMrsCntfrqEl0) {
             const u8 rt = static_cast<u8>(insn & 31);
             std::vector<u32> stub;
-            EmitLoadImm64(stub, rt, kSwitchTimerHz);
-            stub.push_back(EncodeRet());
-
-            std::size_t stub_off = 0;
-            if (!emit(stub, stub_off)) return false;
-            const u32 bl = EncodeBl(static_cast<s64>(stub_off) - static_cast<s64>(insn_off));
-            std::memcpy(rw_base + insn_off, &bl, sizeof(u32));
+            if (rt != 31) {
+                EmitLoadImm64(stub, rt, kSwitchTimerHz);
+            }
+            if (!emit_and_link(stub, insn_off)) return false;
             ++out_stats.cntfrq_patched;
         } else if ((insn & kMrsRegMask) == kMrsCntpctEl0) {
             const u8 rt = static_cast<u8>(insn & 31);
             std::vector<u32> stub;
-            stub.push_back(EncodeStpPre(29, 30, -16));
-            if (rt != 0) stub.push_back(EncodeStpPre(0, 1, -16));
+            EmitSaveCallerRegs(stub);
             EmitLoadImm64(stub, 16, targets.timer_cntpct_fn);
             stub.push_back(EncodeBlr(16));
-            if (rt != 0 && rt != 31) stub.push_back(EncodeMovReg(rt, 0));
-            if (rt != 0) stub.push_back(EncodeLdpPost(0, 1, 16));
-            stub.push_back(EncodeLdpPost(29, 30, 16));
-            stub.push_back(EncodeRet());
-
-            std::size_t stub_off = 0;
-            if (!emit(stub, stub_off)) return false;
-            const u32 bl = EncodeBl(static_cast<s64>(stub_off) - static_cast<s64>(insn_off));
-            std::memcpy(rw_base + insn_off, &bl, sizeof(u32));
+            if (rt < 19) {
+                stub.push_back(EncodeStrSpImm(0, static_cast<u16>(rt * 8)));
+            } else if (rt != 31) {
+                stub.push_back(EncodeMovReg(rt, 0));
+            }
+            EmitRestoreCallerRegs(stub);
+            if (!emit_and_link(stub, insn_off)) return false;
             ++out_stats.cntpct_patched;
         }
     }

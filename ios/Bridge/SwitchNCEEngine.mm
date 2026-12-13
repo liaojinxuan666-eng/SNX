@@ -1,11 +1,15 @@
 #import "SwitchNCEEngine.h"
+#import "SwitchNCEAudio.h"
 
 #include "switch_nce/guest_thread.hpp"
 #include "switch_nce/hle_ffi.h"
+#include "switch_nce/nce_demo.hpp"
 #include "switch_nce/nce_runtime.hpp"
 #include "switch_nce/vk_renderer.hpp"
 
+#include <atomic>
 #include <cmath>
+#include <cstring>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <unistd.h>
@@ -48,7 +52,6 @@ uint64_t CurrentResidentMemoryMB() {
     return 0;
 }
 
-// Searches Documents/Drivers/ first (hot-loaded user drivers) then App/Frameworks/.
 NSString* LocateVulkanIcd(NSString** outName) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString *> *candidates = @[
@@ -67,7 +70,6 @@ NSString* LocateVulkanIcd(NSString** outName) {
                 return full;
             }
         }
-        // Also accept any custom *.dylib dropped into Documents/Drivers/
         NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:driversDir error:nil];
         for (NSString *f in files) {
             if ([[f pathExtension].lowercaseString isEqualToString:@"dylib"]) {
@@ -101,14 +103,24 @@ NSString* LocateVulkanIcd(NSString** outName) {
 @implementation SwitchNCEStatus
 @end
 
+enum class EngineRunMode {
+    None,
+    VkSmokeTest,
+    NceDemo,
+    GameBinary,
+};
+
 @implementation SwitchNCEEngine {
     HleKernel* _rustKernel;
     switch_nce::DualMappedJitRegion _jit;
     switch_nce::VulkanRenderer _renderer;
     switch_nce::GuestThread _guestThread;
+    SwitchNCEAudioOutput *_audio;
+    EngineRunMode _mode;
     BOOL _running;
-    BOOL _smokeMode;
     float _smokePhase;
+    std::atomic<uint64_t> _hidButtons;
+    switch_nce::NceDemoState _demoState;
     NSString *_gpuSummary;
 }
 
@@ -137,18 +149,13 @@ NSString* LocateVulkanIcd(NSString** outName) {
     return _gpuSummary ?: @"Vulkan 1.3 (Not Initialized)";
 }
 
-- (BOOL)startVulkanSmokeTestWithMetalLayer:(CAMetalLayer *)layer
-                                     width:(uint32_t)width
-                                    height:(uint32_t)height
-                                     error:(NSError **)error {
-    [self shutdown];
-
+- (BOOL)initVulkanWithLayer:(CAMetalLayer *)layer width:(uint32_t)width height:(uint32_t)height error:(NSError **)error {
     NSString *icdName = nil;
     NSString *icdPath = LocateVulkanIcd(&icdName);
     if (icdPath.length == 0) {
         if (error) {
             *error = [NSError errorWithDomain:@"SwitchNCE" code:99
-                                     userInfo:@{NSLocalizedDescriptionKey: @"No Vulkan ICD found. Tap + to import libvulkan_kosmickrisp.dylib into Documents/Drivers/ or embed it in Frameworks/."}];
+                                     userInfo:@{NSLocalizedDescriptionKey: @"No Vulkan ICD found. Tap + to import libvulkan_kosmickrisp.dylib into Documents/Drivers/."}];
         }
         return NO;
     }
@@ -170,14 +177,94 @@ NSString* LocateVulkanIcd(NSString** outName) {
         }
         return NO;
     }
+    return YES;
+}
+
+- (BOOL)startVulkanSmokeTestWithLayer:(CAMetalLayer *)layer
+                                width:(uint32_t)width
+                               height:(uint32_t)height
+                                error:(NSError **)error {
+    [self shutdown];
+    if (![self initVulkanWithLayer:layer width:width height:height error:error]) return NO;
 
     const auto &caps = _renderer.Caps();
     _gpuSummary = [NSString stringWithFormat:@"%s (%s) • %s",
         caps.device_name.c_str(),
         switch_nce::vk::DeviceCapsProbe::VendorName(caps.icd_vendor),
-        caps.has_dynamic_rendering ? "Vk1.3 DynRender" : "RenderPass Fallback"];
-    _smokeMode = YES;
+        caps.has_dynamic_rendering ? "Vk1.3 DynRender" : "RenderPass"];
+    _mode = EngineRunMode::VkSmokeTest;
     _smokePhase = 0.0f;
+    _running = YES;
+    return YES;
+}
+
+- (BOOL)startNceDemoWithLayer:(CAMetalLayer *)layer
+                        width:(uint32_t)width
+                       height:(uint32_t)height
+                        error:(NSError **)error {
+    [self shutdown];
+    if (![self initVulkanWithLayer:layer width:width height:height error:error]) return NO;
+
+    _rustKernel = switch_hle_create();
+    switch_hle_set_gpu_submit_cb(_rustKernel, &SwitchNceGpuSubmitTrampoline, &_renderer);
+
+    _demoState = switch_nce::NceDemoState{};
+    _demoState.nce_verified = false;
+
+    // Run real ARM64 NCE JIT self-test on Apple Silicon if JIT is available
+    std::string err;
+    const auto code = switch_nce::NceDemo::BuildArm64SelfTestCode();
+    const size_t code_bytes = code.size() * sizeof(uint32_t);
+    constexpr size_t kTrampolineOffset = 16 * 1024;
+    constexpr size_t kTrampolineReserve = 32 * 1024;
+
+    if (_jit.Allocate(kTrampolineOffset + kTrampolineReserve, &err)) {
+        std::memcpy(_jit.RwBase(), code.data(), code_bytes);
+
+        switch_nce::NceTrampolineTargets targets{};
+        targets.svc_dispatch_fn = reinterpret_cast<uint64_t>(&SwitchNceSvcTrampoline);
+        targets.tls_read_fn     = reinterpret_cast<uint64_t>(&SwitchNceTlsTrampoline);
+        targets.timer_cntpct_fn = reinterpret_cast<uint64_t>(&SwitchNceCntpctTrampoline);
+
+        switch_nce::RewriteStats stats{};
+        if (switch_nce::Arm64Rewriter::RewriteTextInPlace(
+                _jit.RwBase(), 0, code_bytes, kTrampolineOffset, kTrampolineReserve, targets, stats, &err)) {
+            _jit.FlushInstructionCache(0, code_bytes);
+            _jit.FlushInstructionCache(kTrampolineOffset, stats.trampoline_bytes_used);
+
+            switch_nce::GuestLaunchConfig launch{};
+            launch.entry_rx_addr = _jit.RxBase();
+            launch.arg_x0 = reinterpret_cast<uint64_t>(&_demoState.mailbox);
+            launch.arg_x1 = 0;
+            HleKernel *kernelPtr = _rustKernel;
+            launch.on_thread_attach = [kernelPtr]() { g_active_rust_kernel = kernelPtr; };
+
+            if (_guestThread.Start(launch, &err)) {
+                _guestThread.StopAndJoin();
+                const auto &mb = _demoState.mailbox;
+                _demoState.nce_verified =
+                    (mb.magic == switch_nce::NceDemo::kExpectedMagic) &&
+                    (mb.cntfrq == switch_nce::kSwitchTimerHz) &&
+                    (mb.total_mem_bytes == 3ULL * 1024ULL * 1024ULL * 1024ULL) &&
+                    (mb.tls_ptr != 0);
+            }
+        }
+    }
+
+    // Ensure 1280x720 Rust vi:u framebuffer is allocated
+    (void)switch_hle_framebuffer_ptr(_rustKernel);
+
+    _audio = [[SwitchNCEAudioOutput alloc] init];
+    [_audio start];
+
+    const auto &caps = _renderer.Caps();
+    const uint64_t svcs = switch_hle_svc_count(_rustKernel);
+    _gpuSummary = [NSString stringWithFormat:@"%s (SVC:%llu) • %s • 720p Blit",
+        _demoState.nce_verified ? "NCE JIT PASS" : "NCE JIT SKIP",
+        (unsigned long long)svcs,
+        caps.device_name.c_str()];
+
+    _mode = EngineRunMode::NceDemo;
     _running = YES;
     return YES;
 }
@@ -192,36 +279,22 @@ NSString* LocateVulkanIcd(NSString** outName) {
     NSData *fileData = [NSData dataWithContentsOfFile:filePath options:NSDataReadingMappedIfSafe error:error];
     if (!fileData) return NO;
 
-    NSString *icdName = nil;
-    NSString *icdPath = LocateVulkanIcd(&icdName);
-
-    switch_nce::VulkanRendererConfig vkCfg{};
-    vkCfg.icd_dylib_path = icdPath.UTF8String;
-    vkCfg.native_metal_layer = (__bridge void *)layer;
-    vkCfg.width = width;
-    vkCfg.height = height;
-    vkCfg.staging_ring_bytes = 16 * 1024 * 1024;
-    vkCfg.prefer_dynamic_rendering = true;
-    vkCfg.prefer_extended_dynamic_state = true;
-
-    std::string err;
-    if (!_renderer.Initialize(vkCfg, &err)) {
-        if (error) {
-            *error = [NSError errorWithDomain:@"SwitchNCE" code:100
-                                     userInfo:@{NSLocalizedDescriptionKey: @(err.c_str())}];
-        }
-        return NO;
-    }
+    if (![self initVulkanWithLayer:layer width:width height:height error:error]) return NO;
 
     BinaryLayoutFfi layout{};
-    if (switch_hle_probe_binary(static_cast<const uint8_t *>(fileData.bytes), fileData.length, &layout) != 0) {
+    int32_t probe = switch_hle_probe_binary(static_cast<const uint8_t *>(fileData.bytes), fileData.length, &layout);
+    if (probe != 0) {
+        NSString *msg = (probe == -4)
+            ? @"Encrypted retail .nsp detected (contains .nca). Decrypted ExeFS / .nro / .nso or prod.keys support is required."
+            : @"Selected file is not a valid Switch NRO0, NSO0, or unencrypted PFS0 binary.";
         if (error) {
             *error = [NSError errorWithDomain:@"SwitchNCE" code:101
-                                     userInfo:@{NSLocalizedDescriptionKey: @"Selected file is not a valid Switch NSO0 or NRO0 binary"}];
+                                     userInfo:@{NSLocalizedDescriptionKey: msg}];
         }
         return NO;
     }
 
+    std::string err;
     constexpr size_t kTrampolineReserve = 256 * 1024;
     if (!_jit.Allocate(layout.image_span + kTrampolineReserve, &err)) {
         if (error) {
@@ -262,6 +335,9 @@ NSString* LocateVulkanIcd(NSString** outName) {
     _rustKernel = switch_hle_create();
     switch_hle_set_gpu_submit_cb(_rustKernel, &SwitchNceGpuSubmitTrampoline, &_renderer);
 
+    _audio = [[SwitchNCEAudioOutput alloc] init];
+    [_audio start];
+
     switch_nce::GuestLaunchConfig launch{};
     launch.entry_rx_addr = _jit.RxBase() + layout.text_offset;
     launch.arg_x0 = layout.is_nro ? reinterpret_cast<uint64_t>(switch_hle_hbl_config_ptr(_rustKernel)) : 0;
@@ -278,30 +354,41 @@ NSString* LocateVulkanIcd(NSString** outName) {
     }
 
     const auto &caps = _renderer.Caps();
-    _gpuSummary = [NSString stringWithFormat:@"%s (%s) • %s • %s",
+    _gpuSummary = [NSString stringWithFormat:@"%s (%s) • %s",
         caps.device_name.c_str(),
         switch_nce::vk::DeviceCapsProbe::VendorName(caps.icd_vendor),
-        caps.has_dynamic_rendering ? "Vk1.3 DynRender" : "RenderPass Fallback",
         layout.is_nro ? "NRO0" : "NSO0"];
-    _smokeMode = NO;
+    _mode = EngineRunMode::GameBinary;
     _running = YES;
     return YES;
 }
 
 - (void)updateHidButtons:(uint64_t)buttonsMask {
+    _hidButtons.store(buttonsMask, std::memory_order_relaxed);
     if (_rustKernel) {
         switch_hle_set_hid_buttons(_rustKernel, buttonsMask);
     }
 }
 
+- (void)trimGpuCaches {
+    _renderer.TrimMemory();
+}
+
 - (void)stepFrame {
     if (!_running) return;
-    if (_smokeMode) {
+
+    if (_mode == EngineRunMode::VkSmokeTest) {
         _smokePhase += 0.03f;
         float r = 0.12f + 0.10f * std::sin(_smokePhase);
         float g = 0.18f + 0.14f * std::sin(_smokePhase + 2.094f);
         float b = 0.28f + 0.18f * std::sin(_smokePhase + 4.188f);
         _renderer.PresentFrame(r, g, b, 1.0f);
+    } else if (_mode == EngineRunMode::NceDemo && _rustKernel) {
+        uint32_t w = 1280, h = 720;
+        switch_hle_framebuffer_dims(_rustKernel, &w, &h);
+        uint8_t *fb = switch_hle_framebuffer_ptr(_rustKernel);
+        switch_nce::NceDemo::RenderFramebuffer(fb, w, h, _hidButtons.load(std::memory_order_relaxed), _demoState);
+        _renderer.PresentFramebuffer(fb, w, h);
     } else {
         _renderer.PresentFrame(0.06f, 0.08f, 0.14f, 1.0f);
     }
@@ -309,8 +396,15 @@ NSString* LocateVulkanIcd(NSString** outName) {
 
 - (void)shutdown {
     _running = NO;
-    _smokeMode = NO;
+    _mode = EngineRunMode::None;
+    if (_rustKernel) {
+        switch_hle_request_exit(_rustKernel);
+    }
     _guestThread.StopAndJoin();
+    if (_audio) {
+        [_audio stop];
+        _audio = nil;
+    }
     _renderer.Shutdown();
     _jit.Release();
     if (_rustKernel) {

@@ -20,12 +20,20 @@ NS_ASSUME_NONNULL_BEGIN
                 height:(uint32_t)height
                  error:(NSError * _Nullable * _Nullable)error;
 
-- (BOOL)startVulkanSmokeTestWithMetalLayer:(CAMetalLayer *)layer
-                                     width:(uint32_t)width
-                                    height:(uint32_t)height
-                                     error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)startVulkanSmokeTestWithLayer:(CAMetalLayer *)layer
+                                width:(uint32_t)width
+                               height:(uint32_t)height
+                                error:(NSError * _Nullable * _Nullable)error
+    NS_SWIFT_NAME(startVulkanSmokeTest(layer:width:height:));
+
+- (BOOL)startNceDemoWithLayer:(CAMetalLayer *)layer
+                        width:(uint32_t)width
+                       height:(uint32_t)height
+                        error:(NSError * _Nullable * _Nullable)error
+    NS_SWIFT_NAME(startNceDemo(layer:width:height:));
 
 - (void)updateHidButtons:(uint64_t)buttonsMask;
+- (void)trimGpuCaches;
 - (void)stepFrame;
 - (void)shutdown;
 

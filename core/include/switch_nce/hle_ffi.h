@@ -30,14 +30,19 @@ typedef struct BinaryLayoutFfi {
 
 typedef int32_t (*GpuSubmitCallback)(void* user_data, const GpfifoEntryFfi* entries, size_t count);
 
-HleKernel*  switch_hle_create(void);
-void        switch_hle_destroy(HleKernel* kernel);
-uint8_t*    switch_hle_tls_ptr(HleKernel* kernel);
-const void* switch_hle_hbl_config_ptr(HleKernel* kernel);
-void        switch_hle_set_gpu_submit_cb(HleKernel* kernel, GpuSubmitCallback cb, void* user_data);
-void        switch_hle_set_hid_buttons(HleKernel* kernel, uint64_t buttons_mask);
-void        switch_hle_dispatch_svc(HleKernel* kernel, uint16_t svc_id, uint64_t* regs_x0_x7);
-uint32_t    switch_hle_has_exited(const HleKernel* kernel);
+HleKernel*     switch_hle_create(void);
+void           switch_hle_destroy(HleKernel* kernel);
+uint8_t*       switch_hle_tls_ptr(HleKernel* kernel);
+const void*    switch_hle_hbl_config_ptr(HleKernel* kernel);
+const uint8_t* switch_hle_hid_shm_ptr(const HleKernel* kernel);
+uint8_t*       switch_hle_framebuffer_ptr(HleKernel* kernel);
+void           switch_hle_framebuffer_dims(const HleKernel* kernel, uint32_t* out_w, uint32_t* out_h);
+void           switch_hle_set_gpu_submit_cb(HleKernel* kernel, GpuSubmitCallback cb, void* user_data);
+void           switch_hle_set_hid_buttons(HleKernel* kernel, uint64_t buttons_mask);
+void           switch_hle_dispatch_svc(HleKernel* kernel, uint16_t svc_id, uint64_t* regs_x0_x7);
+void           switch_hle_request_exit(const HleKernel* kernel);
+uint32_t       switch_hle_has_exited(const HleKernel* kernel);
+uint64_t       switch_hle_svc_count(const HleKernel* kernel);
 
 int32_t switch_hle_probe_binary(const uint8_t* file_data, size_t file_size, BinaryLayoutFfi* out_layout);
 int32_t switch_hle_load_binary_into(const uint8_t* file_data, size_t file_size, uint8_t* dst_rw, size_t dst_size);

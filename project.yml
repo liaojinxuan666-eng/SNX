@@ -46,6 +46,7 @@ targets:
       - sdk: Foundation.framework
       - sdk: QuartzCore.framework
       - sdk: Metal.framework
+      - sdk: AudioToolbox.framework
       - sdk: GameController.framework
       - sdk: UniformTypeIdentifiers.framework
     postBuildScripts:

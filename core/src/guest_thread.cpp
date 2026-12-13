@@ -12,8 +12,6 @@ thread_local bool    g_guest_exit_armed = false;
 
 #if defined(__aarch64__)
 [[maybe_unused]] void EnterGuestArm64(const void* entry_rx, u64 guest_sp, u64 x0, u64 x1) {
-    // Save callee-saved host SP in X19, switch to 16-byte aligned Switch guest stack,
-    // pass X0/X1 per Horizon OS / libnx Homebrew ABI, and BLR into native RX code.
     register u64 r_x0 asm("x0") = x0;
     register u64 r_x1 asm("x1") = x1;
     register u64 r_sp asm("x9") = guest_sp;
@@ -54,8 +52,9 @@ bool GuestThread::Start(const GuestLaunchConfig& cfg, std::string* err) {
     const std::size_t aligned_stack = AlignUp(cfg.stack_bytes, kIosPageSize);
     guest_stack_.assign(aligned_stack, 0);
     const u64 raw_top = reinterpret_cast<u64>(guest_stack_.data() + guest_stack_.size());
-    stack_top_ = raw_top & ~0xFULL; // ARM64 ABI requires 16-byte SP alignment
+    stack_top_ = raw_top & ~0xFULL;
 
+    stop_requested_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     worker_ = std::thread([this, cfg]() {
         if (cfg.on_thread_attach) {
@@ -66,7 +65,6 @@ bool GuestThread::Start(const GuestLaunchConfig& cfg, std::string* err) {
 #if defined(__aarch64__)
             EnterGuestArm64(cfg.entry_rx_addr, stack_top_, cfg.arg_x0, cfg.arg_x1);
 #else
-            // Host non-ARM64 sandbox: validate launch contract cleanly without executing AArch64 opcodes.
             (void)cfg;
 #endif
         }
@@ -78,6 +76,7 @@ bool GuestThread::Start(const GuestLaunchConfig& cfg, std::string* err) {
 }
 
 void GuestThread::StopAndJoin() {
+    stop_requested_.store(true, std::memory_order_release);
     if (worker_.joinable()) {
         worker_.join();
     }

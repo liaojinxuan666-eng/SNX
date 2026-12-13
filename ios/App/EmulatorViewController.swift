@@ -7,8 +7,14 @@ final class VulkanHostView: UIView {
     var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 }
 
+enum EmulatorLaunchMode {
+    case game(URL)
+    case vkSmokeTest
+    case nceDemo
+}
+
 final class EmulatorViewController: UIViewController {
-    private let gameURL: URL?
+    private let mode: EmulatorLaunchMode
     private let engine = SwitchNCEEngine()
     private let hostView = VulkanHostView()
     private let controllerOverlay = VirtualControllerView()
@@ -17,8 +23,8 @@ final class EmulatorViewController: UIViewController {
     private var frameCounter = 0
     private var lastFpsTimestamp: CFTimeInterval = 0
 
-    init(gameURL: URL?) {
-        self.gameURL = gameURL
+    init(mode: EmulatorLaunchMode) {
+        self.mode = mode
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -99,16 +105,24 @@ final class EmulatorViewController: UIViewController {
         engine.shutdown()
     }
 
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        engine.trimGpuCaches()
+    }
+
     private func bootEngine() {
         let scale = UIScreen.main.scale
-        let w = UInt32(max(hostView.bounds.width * scale, 1280))
+        let w = UInt32(max(hostView.bounds.width * scale, 720))
         let h = UInt32(max(hostView.bounds.height * scale, 720))
 
         do {
-            if let url = gameURL {
+            switch mode {
+            case .game(let url):
                 try engine.bootGame(atPath: url.path, metalLayer: hostView.metalLayer, width: w, height: h)
-            } else {
-                try engine.startVulkanSmokeTest(with: hostView.metalLayer, width: w, height: h)
+            case .vkSmokeTest:
+                try engine.startVulkanSmokeTest(layer: hostView.metalLayer, width: w, height: h)
+            case .nceDemo:
+                try engine.startNceDemo(layer: hostView.metalLayer, width: w, height: h)
             }
             hudLabel.text = "  \(engine.gpuBackendSummary)  "
             let link = CADisplayLink(target: self, selector: #selector(onVSync(_:)))
@@ -130,15 +144,22 @@ final class EmulatorViewController: UIViewController {
     @objc private func onVSync(_ link: CADisplayLink) {
         engine.stepFrame()
         frameCounter += 1
-        if lastFpsTimestamp == 0 { lastFpsTimestamp = link.timestamp }
-        let dt = link.timestamp - lastFpsTimestamp
-        if dt >= 1.0 {
-            let fps = Int(Double(frameCounter) / dt)
+        if lastFpsTimestamp == 0 {
+            lastFpsTimestamp = link.timestamp
+            return
+        }
+        let elapsed = link.timestamp - lastFpsTimestamp
+        if elapsed >= 1.0 {
+            let fps = Int(Double(frameCounter) / elapsed)
             let ram = SwitchNCEEngine.probeRuntimeEnvironment().residentMemoryMB
             hudLabel.text = "  \(fps) FPS • \(ram) MB • \(engine.gpuBackendSummary)  "
             frameCounter = 0
             lastFpsTimestamp = link.timestamp
         }
+    }
+
+    @objc private func exitTapped() {
+        dismiss(animated: true)
     }
 
     private func setupBluetoothControllers() {
@@ -149,22 +170,18 @@ final class EmulatorViewController: UIViewController {
                   let pad = ctrl.extendedGamepad else { return }
             pad.valueChangedHandler = { [weak self] gp, _ in
                 var mask: UInt64 = 0
-                if gp.buttonA.isPressed { mask |= SwitchHidButton.a.rawValue }
-                if gp.buttonB.isPressed { mask |= SwitchHidButton.b.rawValue }
-                if gp.buttonX.isPressed { mask |= SwitchHidButton.x.rawValue }
-                if gp.buttonY.isPressed { mask |= SwitchHidButton.y.rawValue }
-                if gp.leftShoulder.isPressed { mask |= SwitchHidButton.l.rawValue }
-                if gp.rightShoulder.isPressed { mask |= SwitchHidButton.r.rawValue }
-                if gp.dpad.up.isPressed { mask |= SwitchHidButton.dUp.rawValue }
-                if gp.dpad.down.isPressed { mask |= SwitchHidButton.dDown.rawValue }
-                if gp.dpad.left.isPressed { mask |= SwitchHidButton.dLeft.rawValue }
-                if gp.dpad.right.isPressed { mask |= SwitchHidButton.dRight.rawValue }
+                if gp.buttonA.isPressed { mask |= (1 << 0) }
+                if gp.buttonB.isPressed { mask |= (1 << 1) }
+                if gp.buttonX.isPressed { mask |= (1 << 2) }
+                if gp.buttonY.isPressed { mask |= (1 << 3) }
+                if gp.leftShoulder.isPressed { mask |= (1 << 6) }
+                if gp.rightShoulder.isPressed { mask |= (1 << 7) }
+                if gp.dpad.left.isPressed { mask |= (1 << 12) }
+                if gp.dpad.up.isPressed { mask |= (1 << 13) }
+                if gp.dpad.right.isPressed { mask |= (1 << 14) }
+                if gp.dpad.down.isPressed { mask |= (1 << 15) }
                 self?.engine.updateHidButtons(mask)
             }
         }
-    }
-
-    @objc private func exitTapped() {
-        dismiss(animated: true)
     }
 }
