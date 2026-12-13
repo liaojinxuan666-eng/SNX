@@ -1,5 +1,6 @@
 #include "switch_nce/nce_runtime.hpp"
 #include "switch_nce/vk13_kosmic_renderer.hpp"
+#include "switch_nce/vk/maxwell_to_vk.hpp"
 
 #include <cassert>
 #include <cstring>
@@ -29,7 +30,7 @@ void TestArm64RewriterHotpath() {
         0xD53BD060u, // MRS X0, TPIDRRO_EL0
         0xD53BE001u, // MRS X1, CNTFRQ_EL0
         0xD53BE022u, // MRS X2, CNTPCT_EL0
-        0xD4000421u, // SVC #0x21 (SendSyncRequest)
+        0xD4000421u, // SVC #0x21
         0xD65F03C0u, // RET
     };
     std::memcpy(jit.RwBase(), guest_code.data(), guest_code.size() * sizeof(u32));
@@ -48,32 +49,46 @@ void TestArm64RewriterHotpath() {
     std::cout << "[PASS] TestArm64RewriterHotpath (trampolines=" << stats.trampoline_bytes_used << "B)\n";
 }
 
-void TestVk13KosmicPipelineAndCache() {
+void TestEdenVulkan13Subsystems() {
+    // 1. Verify Maxwell->Vk topology translation (including Apple/KosmicKrisp quad rewrite flag)
+    assert(vk::TranslateTopology(0x0004).vk_primitive_topology == 3);
+    assert(!vk::TranslateTopology(0x0004).needs_index_rewrite);
+    assert(vk::TranslateTopology(0x0007).needs_index_rewrite); // Quads -> Triangles
+
+    // 2. Initialize Vk13KosmicRenderer with 1 MiB test staging ring
     Vk13KosmicRenderer renderer;
     Vk13RendererConfig cfg{};
     cfg.icd_dylib_path = "Frameworks/libvulkan_kosmickrisp.dylib";
     cfg.width = 1280;
     cfg.height = 720;
+    cfg.staging_ring_bytes = 1024 * 1024;
     cfg.enable_dynamic_rendering = true;
 
     std::string err;
     assert(renderer.Initialize(cfg, &err));
 
-    // Register dummy SPIR-V words for VS/FS offsets
-    renderer.RegisterSpirvShader(0x1000, {0x07230203u, 0x00010500u});
-    renderer.RegisterSpirvShader(0x2000, {0x07230203u, 0x00010500u});
+    // 3. Verify tick-reclaimed StagingBufferPool
+    const u32 uniform_data[4] = {1, 2, 3, 4};
+    auto slice = renderer.UploadStaging(uniform_data, sizeof(uniform_data), 256);
+    assert(slice.mapped != nullptr);
+    assert(slice.tick == 1);
+    assert(renderer.StagingPool().UsedBytes() == 256);
 
-    // Build Maxwell GPFIFO pushbuffer issuing Clear + 2 draws (tests pipeline cache MISS -> HIT)
+    // 4. Submit Maxwell GPFIFO with Clear + Cull/Depth state + 2 batched draws inside ONE Dynamic Rendering pass
     std::vector<u32> pb = {
         MakeDmaHeader(1, 4, 0x0360), FloatToBits(0.05f), FloatToBits(0.1f), FloatToBits(0.2f), FloatToBits(1.0f),
-        MakeDmaHeader(4, 0x3C, 0x0674), // ClearBuffers
-        MakeDmaHeader(3, 1, 0x0800), 0x1000u,
-        MakeDmaHeader(3, 1, 0x0840), 0x2000u,
-        MakeDmaHeader(4, 4, 0x0586), // Triangles
+        MakeDmaHeader(4, 0x3C, 0x0674), // ClearBuffers -> starts Dynamic Rendering pass #1
+        MakeDmaHeader(3, 1, 0x0646), 1u,      // CullEnable = true
+        MakeDmaHeader(3, 1, 0x0648), 0x0405u, // CullFace = Back
+        MakeDmaHeader(3, 1, 0x04B3), 1u,      // DepthTestEnable = true
+        MakeDmaHeader(3, 1, 0x04C3), 0x0201u, // DepthFunc = Less
+        MakeDmaHeader(3, 1, 0x0800), 0x1000u, // VS
+        MakeDmaHeader(3, 1, 0x0840), 0x2000u, // FS
+        MakeDmaHeader(4, 4, 0x0586),          // Triangles
         MakeDmaHeader(1, 2, 0x035D), 0u, 3u,
-        MakeDmaHeader(4, 0, 0x0585), // Draw 1 (pipeline cache MISS)
+        MakeDmaHeader(4, 0, 0x0585),          // Draw #1 (flushes dirty dynamic states, pipe MISS)
         MakeDmaHeader(1, 2, 0x035D), 3u, 6u,
-        MakeDmaHeader(4, 0, 0x0585), // Draw 2 (pipeline cache HIT)
+        MakeDmaHeader(4, 0, 0x0585),          // Draw #2 (0 dirty state calls! pipe HIT! same RenderPass!)
     };
 
     const u64 gpu_va = 0x200000000ULL;
@@ -81,12 +96,23 @@ void TestVk13KosmicPipelineAndCache() {
 
     GpfifoEntryFfi entry{gpu_va, static_cast<u32>(pb.size()), 0};
     assert(renderer.SubmitGpfifo(&entry, 1));
+
+    // Verify Eden-style optimizations:
     assert(renderer.ClearCalls() == 1);
     assert(renderer.DrawCalls() == 2);
-    assert(renderer.CachedPipelines() == 1); // Second draw hit the cached pipeline
+    assert(renderer.CachedPipelines() == 1);     // Second draw hit pipeline cache
+    assert(renderer.RenderPassBegins() == 1);    // Both draws batched into 1 Dynamic Rendering pass!
+    assert(renderer.DynamicStateEmissions() == 5); // Viewport, Scissor, Topology, Cull, Depth emitted once, NOT twice!
 
-    std::cout << "[PASS] TestVk13KosmicPipelineAndCache (draws=" << renderer.DrawCalls()
-              << ", cached_pipelines=" << renderer.CachedPipelines() << ")\n";
+    // Simulate GPU retiring tick 1 -> StagingBufferPool reclaims all 256 bytes cleanly
+    renderer.Semaphore().SignalGpuTick(1);
+    assert(renderer.StagingPool().ReclaimCompleted() == 256);
+    assert(renderer.StagingPool().UsedBytes() == 0);
+
+    std::cout << "[PASS] TestEdenVulkan13Subsystems (passes=" << renderer.RenderPassBegins()
+              << ", draws=" << renderer.DrawCalls()
+              << ", dyn_states=" << renderer.DynamicStateEmissions()
+              << ", cached_pipes=" << renderer.CachedPipelines() << ")\n";
     for (const auto& line : renderer.FrameTrace()) {
         std::cout << "  " << line << "\n";
     }
@@ -96,7 +122,7 @@ void TestVk13KosmicPipelineAndCache() {
 
 int main() {
     TestArm64RewriterHotpath();
-    TestVk13KosmicPipelineAndCache();
-    std::cout << "All SwitchNCE-KosmicKrisp hotpath tests passed!\n";
+    TestEdenVulkan13Subsystems();
+    std::cout << "All SwitchNCE-KosmicKrisp Eden-Vulkan1.3 tests passed!\n";
     return 0;
 }

@@ -10,6 +10,9 @@ option(SWITCH_NCE_LINK_RUST_HLE "Link prebuilt libswitch_hle.a from rust/switch_
 add_library(switch_nce_hotpath STATIC
     cpp/nce_runtime.cpp
     cpp/vk13_kosmic_renderer.cpp
+    cpp/vk/maxwell_to_vk.cpp
+    cpp/vk/vk_staging_buffer_pool.cpp
+    cpp/vk/vk_scheduler.cpp
 )
 
 target_include_directories(switch_nce_hotpath PUBLIC
