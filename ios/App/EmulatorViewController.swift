@@ -108,7 +108,7 @@ final class EmulatorViewController: UIViewController {
             if let url = gameURL {
                 try engine.bootGame(atPath: url.path, metalLayer: hostView.metalLayer, width: w, height: h)
             } else {
-                try engine.startVulkanSmokeTest(withMetalLayer: hostView.metalLayer, width: w, height: h)
+                try engine.startVulkanSmokeTest(with: hostView.metalLayer, width: w, height: h)
             }
             hudLabel.text = "  \(engine.gpuBackendSummary)  "
             let link = CADisplayLink(target: self, selector: #selector(onVSync(_:)))
