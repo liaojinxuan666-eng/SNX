@@ -1,5 +1,6 @@
 #import "SwitchNCEEngine.h"
 
+#include "switch_nce/guest_thread.hpp"
 #include "switch_nce/hle_ffi.h"
 #include "switch_nce/nce_runtime.hpp"
 #include "switch_nce/vk_renderer.hpp"
@@ -8,7 +9,6 @@
 #include <mach/mach_time.h>
 #include <unistd.h>
 
-// Darwin csops() private syscall to query CS_DEBUGGED (0x10000000) JIT status on iOS
 extern "C" int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 static constexpr unsigned int kCsOpsStatus = 0;
 static constexpr uint32_t kCsDebugged      = 0x10000000u;
@@ -18,8 +18,10 @@ namespace {
 thread_local HleKernel* g_active_rust_kernel = nullptr;
 
 extern "C" void SwitchNceSvcTrampoline(uint32_t svc_id, uint64_t* regs_x0_x7) {
-    if (g_active_rust_kernel) {
-        switch_hle_dispatch_svc(g_active_rust_kernel, static_cast<uint16_t>(svc_id), regs_x0_x7);
+    if (!g_active_rust_kernel) return;
+    switch_hle_dispatch_svc(g_active_rust_kernel, static_cast<uint16_t>(svc_id), regs_x0_x7);
+    if (switch_hle_has_exited(g_active_rust_kernel)) {
+        switch_nce::GuestThread::ExitCurrentGuestThread();
     }
 }
 
@@ -28,7 +30,7 @@ extern "C" uint64_t SwitchNceTlsTrampoline() {
 }
 
 extern "C" uint64_t SwitchNceCntpctTrampoline() {
-    return (mach_absolute_time() * 4ULL) / 5ULL; // 24 MHz Apple Silicon -> 19.2 MHz Tegra X1
+    return (mach_absolute_time() * 4ULL) / 5ULL;
 }
 
 extern "C" int32_t SwitchNceGpuSubmitTrampoline(void* user_data, const GpfifoEntryFfi* entries, size_t count) {
@@ -80,6 +82,7 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
     HleKernel* _rustKernel;
     switch_nce::DualMappedJitRegion _jit;
     switch_nce::VulkanRenderer _renderer;
+    switch_nce::GuestThread _guestThread;
     BOOL _running;
     NSString *_gpuSummary;
 }
@@ -140,11 +143,11 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
         return NO;
     }
 
-    NsoLayoutFfi layout{};
-    if (switch_hle_probe_nso_span(static_cast<const uint8_t *>(fileData.bytes), fileData.length, &layout) != 0) {
+    BinaryLayoutFfi layout{};
+    if (switch_hle_probe_binary(static_cast<const uint8_t *>(fileData.bytes), fileData.length, &layout) != 0) {
         if (error) {
             *error = [NSError errorWithDomain:@"SwitchNCE" code:101
-                                     userInfo:@{NSLocalizedDescriptionKey: @"Selected file is not a valid Switch NSO0 binary"}];
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Selected file is not a valid Switch NSO0 or NRO0 binary"}];
         }
         return NO;
     }
@@ -158,11 +161,11 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
         return NO;
     }
 
-    if (switch_hle_load_nso_into(static_cast<const uint8_t *>(fileData.bytes), fileData.length,
-                                 _jit.RwBase(), layout.image_span) != 0) {
+    if (switch_hle_load_binary_into(static_cast<const uint8_t *>(fileData.bytes), fileData.length,
+                                    _jit.RwBase(), layout.image_span) != 0) {
         if (error) {
             *error = [NSError errorWithDomain:@"SwitchNCE" code:103
-                                     userInfo:@{NSLocalizedDescriptionKey: @"Failed to unpack NSO0 segments"}];
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Failed to unpack NSO0/NRO0 segments"}];
         }
         return NO;
     }
@@ -188,13 +191,29 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
 
     _rustKernel = switch_hle_create();
     switch_hle_set_gpu_submit_cb(_rustKernel, &SwitchNceGpuSubmitTrampoline, &_renderer);
-    g_active_rust_kernel = _rustKernel;
+
+    // Launch real ARM64 guest thread with Horizon / libnx Homebrew ABI
+    switch_nce::GuestLaunchConfig launch{};
+    launch.entry_rx_addr = _jit.RxBase() + layout.text_offset;
+    launch.arg_x0 = layout.is_nro ? reinterpret_cast<uint64_t>(switch_hle_hbl_config_ptr(_rustKernel)) : 0;
+    launch.arg_x1 = layout.is_nro ? 0xFFFFFFFFFFFFFFFFULL : 0xFFFF8000ULL;
+    HleKernel *kernelPtr = _rustKernel;
+    launch.on_thread_attach = [kernelPtr]() { g_active_rust_kernel = kernelPtr; };
+
+    if (!_guestThread.Start(launch, &err)) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"SwitchNCE" code:105
+                                     userInfo:@{NSLocalizedDescriptionKey: @(err.c_str())}];
+        }
+        return NO;
+    }
 
     const auto &caps = _renderer.Caps();
-    _gpuSummary = [NSString stringWithFormat:@"%s (%s) • %s",
+    _gpuSummary = [NSString stringWithFormat:@"%s (%s) • %s • %s",
         caps.device_name.c_str(),
         switch_nce::vk::DeviceCapsProbe::VendorName(caps.icd_vendor),
-        caps.has_dynamic_rendering ? "Vk1.3 DynRender" : "RenderPass Fallback"];
+        caps.has_dynamic_rendering ? "Vk1.3 DynRender" : "RenderPass Fallback",
+        layout.is_nro ? "NRO0" : "NSO0"];
     _running = YES;
     return YES;
 }
@@ -207,11 +226,12 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
 
 - (void)stepFrame {
     if (!_running) return;
-    _renderer.StagingPool().ReclaimCompleted();
+    _renderer.PresentFrame(0.06f, 0.08f, 0.14f, 1.0f);
 }
 
 - (void)shutdown {
     _running = NO;
+    _guestThread.StopAndJoin();
     _renderer.Shutdown();
     _jit.Release();
     if (_rustKernel) {

@@ -6,7 +6,8 @@ use crate::cmif::{
     parse_request, write_response, CmifResponse, RESULT_INVALID_ADDRESS, RESULT_INVALID_HANDLE,
     RESULT_NOT_FOUND, RESULT_SUCCESS, RESULT_UNIMPLEMENTED,
 };
-use crate::services::{GpuSubmitCallback, HidState, NvDrvState, ViDisplayState};
+use crate::nro::{build_default_hbl_config, HomebrewConfigEntry};
+use crate::services::{AppletManagerState, GpuSubmitCallback, HidState, NvDrvState, ViDisplayState};
 
 pub mod svc {
     pub const SET_HEAP_SIZE: u16 = 0x01;
@@ -25,10 +26,12 @@ pub enum ServiceKind {
     NvDrv,
     ViUser,
     Hid,
+    AppletOe,
 }
 
 pub struct HleKernel {
     pub tls_buffer: Box<[u8; 0x200]>,
+    pub hbl_config: Box<[HomebrewConfigEntry; 4]>,
     handles: BTreeMap<u32, ServiceKind>,
     next_handle: u32,
     pub exited: bool,
@@ -36,12 +39,19 @@ pub struct HleKernel {
     pub nvdrv: NvDrvState,
     pub vi: ViDisplayState,
     pub hid: HidState,
+    pub applet: AppletManagerState,
 }
 
 impl HleKernel {
     pub fn new() -> Self {
+        let hbl_config = Box::new(build_default_hbl_config(
+            0xFFFF_8000, // Main thread pseudo-handle
+            0x2_0000_0000,
+            64 * 1024 * 1024,
+        ));
         Self {
             tls_buffer: Box::new([0u8; 0x200]),
+            hbl_config,
             handles: BTreeMap::new(),
             next_handle: 0x100,
             exited: false,
@@ -49,6 +59,7 @@ impl HleKernel {
             nvdrv: NvDrvState::new(),
             vi: ViDisplayState::new(),
             hid: HidState::new(),
+            applet: AppletManagerState::new(),
         }
     }
 
@@ -136,6 +147,7 @@ impl HleKernel {
                                     }
                                     "vi:u" | "vi:m" | "vi:s" => Some(ServiceKind::ViUser),
                                     "hid" => Some(ServiceKind::Hid),
+                                    "appletOE" | "appletAE" => Some(ServiceKind::AppletOe),
                                     _ => None,
                                 };
                                 match target {
@@ -148,6 +160,7 @@ impl HleKernel {
                         ServiceKind::NvDrv => self.nvdrv.handle_cmif(&req),
                         ServiceKind::ViUser => self.vi.handle_cmif(&req),
                         ServiceKind::Hid => self.hid.handle_cmif(&req),
+                        ServiceKind::AppletOe => self.applet.handle_cmif(&req),
                     },
                 };
                 write_response(self.tls_buffer.as_mut_slice(), &resp);

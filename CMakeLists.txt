@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
-project(SwitchNCE LANGUAGES CXX)
+project(SNX LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_library(switch_nce_core STATIC
     core/src/nce_runtime.cpp
+    core/src/guest_thread.cpp
     core/src/vk_renderer.cpp
     core/src/vk/vk_device_caps.cpp
     core/src/vk/maxwell_to_vk.cpp
@@ -21,5 +22,5 @@ target_compile_options(switch_nce_core PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_testing()
 add_executable(test_core tests/test_core.cpp)
-target_link_libraries(test_core PRIVATE switch_nce_core)
-add_test(NAME SwitchNCECoreTests COMMAND test_core)
+target_link_libraries(test_core PRIVATE switch_nce_core pthread)
+add_test(NAME SNXMilestone1Tests COMMAND test_core)

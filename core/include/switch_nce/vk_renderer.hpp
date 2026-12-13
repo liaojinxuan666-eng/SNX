@@ -27,10 +27,8 @@ struct VulkanRendererConfig {
     bool prefer_extended_dynamic_state = true;
 };
 
-// Pure Vulkan 1.3 renderer with Eden-style iOS compatibility fallbacks:
-//   - Decoupled from any specific ICD (loads whichever Vulkan ICD is bundled in Frameworks/)
-//   - Automatically falls back from EDS1/DynamicRendering to classic pipeline-baked state if ICD lacks it
-//   - Uses MasterSemaphore + StagingBufferPool + TBDR-friendly CommandScheduler
+struct VulkanDeviceHandles; // Opaque PIMPL holding real VkDevice/VkSwapchainKHR/VkQueue on iOS
+
 class VulkanRenderer {
 public:
     VulkanRenderer();
@@ -45,12 +43,17 @@ public:
     void RegisterSpirvShader(u32 maxwell_offset, std::vector<u32> spirv_words);
     void MapGpuMemory(u64 gpu_va, const u8* host_ptr, std::size_t size);
     bool SubmitGpfifo(const GpfifoEntryFfi* entries, std::size_t count);
+
+    // Real swapchain frame acquisition + DynamicRendering/RenderPass present (called on VSync).
+    bool PresentFrame(float clear_r = 0.06f, float clear_g = 0.08f, float clear_b = 0.14f, float clear_a = 1.0f);
+
     vk::StagingSlice UploadStaging(const void* data, std::size_t bytes, std::size_t alignment = 256);
 
     bool IsInitialized() const { return initialized_; }
     const vk::VulkanDeviceCaps& Caps() const { return caps_; }
     std::size_t DrawCalls() const { return draw_calls_; }
     std::size_t ClearCalls() const { return clear_calls_; }
+    std::size_t PresentedFrames() const { return presented_frames_; }
     std::size_t CachedPipelines() const { return pipeline_cache_.size(); }
     std::size_t DynamicStateEmissions() const { return dynamic_state_emissions_; }
     std::size_t RenderPassBegins() const { return scheduler_.RenderPassTransitions(); }
@@ -65,8 +68,6 @@ private:
         std::size_t size = 0;
     };
 
-    // When EDS1 is unavailable on an ICD, cull/depth state is folded into the PipelineKey
-    // (exact Eden/Yuzu compatibility fallback pattern).
     struct PipelineKey {
         u32 vs_offset = 0;
         u32 fs_offset = 0;
@@ -98,14 +99,14 @@ private:
     VulkanRendererConfig config_{};
     vk::VulkanDeviceCaps caps_{};
     bool initialized_ = false;
-    void* icd_handle_ = nullptr;
+    std::unique_ptr<VulkanDeviceHandles> vk_;
 
     vk::MasterSemaphore semaphore_{};
     vk::CommandScheduler scheduler_;
     vk::StateTracker state_tracker_{};
     std::unique_ptr<vk::StagingBufferPool> staging_pool_;
 
-    std::array<float, 4> clear_color_{0.0f, 0.0f, 0.0f, 1.0f};
+    std::array<float, 4> clear_color_{0.06f, 0.08f, 0.14f, 1.0f};
     u32 vertex_first_ = 0;
     u32 vertex_count_ = 0;
 
@@ -115,6 +116,7 @@ private:
 
     std::size_t draw_calls_ = 0;
     std::size_t clear_calls_ = 0;
+    std::size_t presented_frames_ = 0;
     std::size_t dynamic_state_emissions_ = 0;
 };
 
