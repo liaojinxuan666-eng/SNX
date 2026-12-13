@@ -1,0 +1,57 @@
+name: Build SwitchNCE iOS IPA (arm64)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust iOS target, XcodeGen & Vulkan headers
+        run: |
+          rustup target add aarch64-apple-ios
+          brew install xcodegen vulkan-headers
+
+      - name: Build Rust HLE static library (low-memory release)
+        working-directory: rust/switch_hle
+        run: |
+          cargo test
+          cargo build --release --target aarch64-apple-ios
+
+      - name: Prepare Vulkan headers & optional bundled ICD
+        run: |
+          mkdir -p third_party/vulkan-headers Frameworks
+          cp -R "$(brew --prefix vulkan-headers)/include" third_party/vulkan-headers/
+          # Drop your libvulkan_kosmickrisp.dylib (or libMoltenVK.dylib) into Frameworks/
+
+      - name: Generate Xcode project & build unsigned SwitchNCE.app
+        run: |
+          xcodegen generate
+          xcodebuild \
+            -project SwitchNCE.xcodeproj \
+            -scheme SwitchNCE \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CONFIGURATION_BUILD_DIR="$PWD/build-ios"
+
+      - name: Package SwitchNCE.ipa (TrollStore / Sideload ready)
+        run: |
+          mkdir -p Payload out
+          cp -R build-ios/SwitchNCE.app Payload/
+          codesign --force --sign - --entitlements ios/Resources/SwitchNCE.entitlements Payload/SwitchNCE.app
+          zip -qr out/SwitchNCE.ipa Payload
+          ls -lh out/SwitchNCE.ipa
+
+      - name: Upload SwitchNCE.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: SwitchNCE-iOS-IPA
+          path: out/SwitchNCE.ipa
