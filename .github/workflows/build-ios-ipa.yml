@@ -22,11 +22,15 @@ jobs:
           cargo test
           cargo build --release --target aarch64-apple-ios
 
-      - name: Prepare Vulkan headers & optional bundled ICD
+      - name: Prepare Vulkan headers & fetch KosmicKrisp-iOS ICD (optional)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p third_party/vulkan-headers Frameworks
           cp -R "$(brew --prefix vulkan-headers)/include" third_party/vulkan-headers/
-          # Drop your libvulkan_kosmickrisp.dylib (or libMoltenVK.dylib) into Frameworks/
+          # Try fetching latest libvulkan_kosmickrisp.dylib from KosmicKrisp-iOS releases if published
+          gh release download -R liaojinxuan666-eng/KosmicKrisp-iOS -p "*kosmickrisp*.dylib" -D Frameworks/ || true
+          ls -la Frameworks/
 
       - name: Generate Xcode project & build unsigned SwitchNCE.app
         run: |
@@ -46,6 +50,11 @@ jobs:
         run: |
           mkdir -p Payload out
           cp -R build-ios/SwitchNCE.app Payload/
+          if [ -d Payload/SwitchNCE.app/Frameworks ]; then
+            for dylib in Payload/SwitchNCE.app/Frameworks/*.dylib; do
+              [ -f "$dylib" ] && codesign --force --sign - "$dylib"
+            done
+          fi
           codesign --force --sign - --entitlements ios/Resources/SwitchNCE.entitlements Payload/SwitchNCE.app
           zip -qr out/SwitchNCE.ipa Payload
           ls -lh out/SwitchNCE.ipa
