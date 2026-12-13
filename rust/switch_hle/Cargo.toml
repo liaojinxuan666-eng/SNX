@@ -1,0 +1,16 @@
+[package]
+name = "switch_hle"
+version = "0.1.0"
+edition = "2021"
+description = "Low-memory Horizon OS HLE kernel, IPC/CMIF, NSO0 loader, and nvdrv/vi/hid services for SwitchNCE-iOS"
+
+[lib]
+name = "switch_hle"
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+opt-level = "z"       # Optimize aggressively for binary size & iOS Jetsam RAM footprint
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

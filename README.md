@@ -1,36 +1,34 @@
-# SwitchNCE-iOS
+# SwitchNCE-KosmicKrisp
 
-A modular **NCE (Native Code Execution) + HLE** Nintendo Switch emulator core starter designed for iOS (ARM64) with pluggable **Vulkan 1.3** (`VK_KHR_dynamic_rendering`) and **Metal** graphics backends.
+Hybrid **Rust (low-memory HLE control plane) + C++20 (ARM64 NCE hot path & Vulkan 1.3 renderer)** Nintendo Switch emulator starter designed directly for **KosmicKrisp-iOS** (`libvulkan_kosmickrisp.dylib`).
 
-## Architecture
+## Why This Split Saves RAM on iPhone
 
-1. **Dual-Mapping JIT Allocator (`jit_memory.*`)**
-   - Uses `vm_remap` RW/RX dual-mapping + `sys_icache_invalidate` on iOS/Darwin (compatible with TrollStore / StikDebug / JIT-enabled environments) and `mmap` RWX fallback on Linux for host-side testing.
-   - Handles Switch 4KB page alignment onto iOS 16KB host pages.
-2. **NSO0 Loader (`nso_loader.*`)**
-   - Parses native Switch `NSO0` executables (`.text`, `.rodata`, `.data`, `.bss`), includes a zero-dependency LZ4 block decompressor, and maps executable segments into the dual-mapped JIT region.
-3. **ARM64 In-Place Rewriter (`arm64_rewriter.*`)**
-   - Performs 1:1 AArch64 passthrough while rewriting only guest-incompatible instructions:
-     - `SVC #imm16` -> `BL <trampoline>` (zero-`SIGTRAP` fast-path to HLE SVC dispatcher)
-     - `MRS Xt, TPIDRRO_EL0` -> `BL <tls_trampoline>` (avoids iOS TLS register collision)
-     - `MRS Xt, CNTFRQ_EL0` -> `MOVZ/MOVK` immediate `19,200,000` Hz (Tegra X1 timer frequency)
-     - `MRS Xt, CNTPCT_EL0` -> `BL <timer_trampoline>` (scales Apple Silicon 24MHz counter to 19.2MHz)
-4. **Horizon OS HLE Kernel & CMIF IPC (`hle_kernel.*`)**
-   - Implements core Switch SVCs (`SetHeapSize`, `QueryMemory`, `ExitProcess`, `CreateThread`, `SleepThread`, `CloseHandle`, `ConnectToNamedPort`, `SendSyncRequest`, `OutputDebugString`, `GetInfo`).
-   - Parses Horizon OS CMIF (`SFCI` / `SFCO`) IPC packets and routes `sm:` service lookups to `nvdrv`, `vi:u`, `hid`, etc.
-5. **NvDrv + Maxwell GPFIFO Frontend (`nvdrv_frontend.*`) & Vulkan 1.3 / Metal Bridge (`gpu_backend.hpp`, `vk13_metal_bridge.cpp`)**
-   - Handles `/dev/nvmap`, `/dev/nvhost-as-gpu`, and `/dev/nvhost-gpu` ioctls (`SUBMIT_GPFIFO`).
-   - Decodes Maxwell DMA Pushbuffer headers (`NonIncreasing`, `Increasing`, `InlineData`, `IncreaseOnce`) and Maxwell 3D (`0xB197`) draw/clear/shader methods.
-   - Dispatches clean GPU commands into `IGpuBackend`, with `Vk13MetalBridge` ready to plug into an existing Vulkan 1.3 or Metal renderer.
+- **Rust (`rust/switch_hle/` → `libswitch_hle.a`)**: Handles all non-hot-path Horizon OS subsystems with zero external crate dependencies, zero heap bloat in CMIF IPC, and `opt-level = "z"` + LTO + `panic = "abort"`:
+  - `nso.rs`: `NSO0` parser + zero-copy LZ4 block decompression straight into the RW JIT slice
+  - `cmif.rs`: Stack-buffered `SFCI`/`SFCO` IPC parser & serializer
+  - `kernel.rs`: Compact `BTreeMap` handle table + SVC dispatcher + `sm:` service broker
+  - `services.rs`: `nvdrv` (`/dev/nvmap`, `/dev/nvhost-as-gpu`, `/dev/nvhost-gpu`), `vi:u`, `hid`
+- **C++20 (`cpp/`)**: Keeps only the ultra-hot execution & graphics path:
+  - `nce_runtime.cpp`: iOS `vm_remap` RW/RX dual-mapping JIT + AArch64 in-place rewriter (`SVC`, `TPIDRRO_EL0`, `CNTFRQ_EL0`, `CNTPCT_EL0`) + branch-island trampolines
+  - `vk13_kosmic_renderer.cpp`: Pure **Vulkan 1.3** renderer modeled after Eden/Yuzu Android Vulkan + `KosmicKrisp-iOS` (`dlopen("libvulkan_kosmickrisp.dylib")` + `vk_icdGetInstanceProcAddr` + `VK_EXT_metal_surface` + Vulkan 1.3 Dynamic Rendering `vkCmdBeginRendering` + Pipeline Cache)
+- **iOS Host (`ios/SwitchNCEKosmicHost.mm`)**: Directly mirrors `KosmicKrisp-iOS-main/app/main.m`—binds `CAMetalLayer*` and `Frameworks/libvulkan_kosmickrisp.dylib`, boots `switch_hle`, rewrites the NSO0, and bridges `nvdrv` `SUBMIT_GPFIFO` directly into `Vk13KosmicRenderer`.
 
-## Building & Running Tests (macOS / Linux)
+## Build Instructions
 
+### 1. Build Rust HLE static library for iOS (ARM64)
+```bash
+cd rust/switch_hle
+cargo test
+cargo build --release --target aarch64-apple-ios
+```
+
+### 2. Build C++20 Hot Path & Run Host Tests
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-## Wiring Your Existing Vulkan 1.3 / Metal Renderer
-
-Implement or hook `switch_nce::IGpuBackend` in `include/switch_nce/gpu_backend.hpp` (or inject your `VkDevice` / `VkQueue` / `id<MTLDevice>` callbacks into `Vk13MetalBridge` in `src/vk13_metal_bridge.cpp`). On iOS, pass your `CAMetalLayer*` via `ios/SwitchNCEBridge.mm`.
+### 3. Enable Real KosmicKrisp Vulkan 1.3 Headers on iOS
+Pass `-DSWITCH_NCE_WITH_VULKAN_HEADERS=ON -DSWITCH_NCE_LINK_RUST_HLE=ON` with your Vulkan-Headers include path, and bundle `Frameworks/libvulkan_kosmickrisp.dylib` from `KosmicKrisp-iOS`.
