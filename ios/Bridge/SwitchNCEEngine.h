@@ -20,6 +20,11 @@ NS_ASSUME_NONNULL_BEGIN
                 height:(uint32_t)height
                  error:(NSError * _Nullable * _Nullable)error;
 
+- (BOOL)startVulkanSmokeTestWithMetalLayer:(CAMetalLayer *)layer
+                                     width:(uint32_t)width
+                                    height:(uint32_t)height
+                                     error:(NSError * _Nullable * _Nullable)error;
+
 - (void)updateHidButtons:(uint64_t)buttonsMask;
 - (void)stepFrame;
 - (void)shutdown;

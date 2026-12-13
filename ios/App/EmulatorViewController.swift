@@ -8,7 +8,7 @@ final class VulkanHostView: UIView {
 }
 
 final class EmulatorViewController: UIViewController {
-    private let gameURL: URL
+    private let gameURL: URL?
     private let engine = SwitchNCEEngine()
     private let hostView = VulkanHostView()
     private let controllerOverlay = VirtualControllerView()
@@ -17,7 +17,7 @@ final class EmulatorViewController: UIViewController {
     private var frameCounter = 0
     private var lastFpsTimestamp: CFTimeInterval = 0
 
-    init(gameURL: URL) {
+    init(gameURL: URL?) {
         self.gameURL = gameURL
         super.init(nibName: nil, bundle: nil)
     }
@@ -49,6 +49,7 @@ final class EmulatorViewController: UIViewController {
         hudLabel.layer.cornerRadius = 8
         hudLabel.layer.masksToBounds = true
         hudLabel.textAlignment = .center
+        hudLabel.numberOfLines = 0
         view.addSubview(hudLabel)
 
         let exitBtn = UIButton(type: .system)
@@ -73,9 +74,9 @@ final class EmulatorViewController: UIViewController {
             controllerOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
             hudLabel.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
-            hudLabel.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
-            hudLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
-            hudLabel.heightAnchor.constraint(equalToConstant: 26),
+            hudLabel.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 12),
+            hudLabel.trailingAnchor.constraint(equalTo: exitBtn.leadingAnchor, constant: -8),
+            hudLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 26),
 
             exitBtn.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
             exitBtn.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -14),
@@ -104,7 +105,11 @@ final class EmulatorViewController: UIViewController {
         let h = UInt32(max(hostView.bounds.height * scale, 720))
 
         do {
-            try engine.bootGame(atPath: gameURL.path, metalLayer: hostView.metalLayer, width: w, height: h)
+            if let url = gameURL {
+                try engine.bootGame(atPath: url.path, metalLayer: hostView.metalLayer, width: w, height: h)
+            } else {
+                try engine.startVulkanSmokeTest(withMetalLayer: hostView.metalLayer, width: w, height: h)
+            }
             hudLabel.text = "  \(engine.gpuBackendSummary)  "
             let link = CADisplayLink(target: self, selector: #selector(onVSync(_:)))
             link.add(to: .main, forMode: .common)

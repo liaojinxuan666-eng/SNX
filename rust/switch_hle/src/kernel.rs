@@ -7,7 +7,10 @@ use crate::cmif::{
     RESULT_NOT_FOUND, RESULT_SUCCESS, RESULT_UNIMPLEMENTED,
 };
 use crate::nro::{build_default_hbl_config, HomebrewConfigEntry};
-use crate::services::{AppletManagerState, GpuSubmitCallback, HidState, NvDrvState, ViDisplayState};
+use crate::services::{
+    AppletManagerState, AudRenState, FspSrvState, GpuSubmitCallback, HidState, NvDrvState,
+    ViDisplayState,
+};
 
 pub mod svc {
     pub const SET_HEAP_SIZE: u16 = 0x01;
@@ -27,6 +30,8 @@ pub enum ServiceKind {
     ViUser,
     Hid,
     AppletOe,
+    FspSrv,
+    AudRen,
 }
 
 pub struct HleKernel {
@@ -40,12 +45,14 @@ pub struct HleKernel {
     pub vi: ViDisplayState,
     pub hid: HidState,
     pub applet: AppletManagerState,
+    pub fsp: FspSrvState,
+    pub audren: AudRenState,
 }
 
 impl HleKernel {
     pub fn new() -> Self {
         let hbl_config = Box::new(build_default_hbl_config(
-            0xFFFF_8000, // Main thread pseudo-handle
+            0xFFFF_8000,
             0x2_0000_0000,
             64 * 1024 * 1024,
         ));
@@ -60,6 +67,8 @@ impl HleKernel {
             vi: ViDisplayState::new(),
             hid: HidState::new(),
             applet: AppletManagerState::new(),
+            fsp: FspSrvState,
+            audren: AudRenState::new(),
         }
     }
 
@@ -142,12 +151,12 @@ impl HleKernel {
                                 let svc_name =
                                     core::str::from_utf8(&req.payload[..end]).unwrap_or("");
                                 let target = match svc_name {
-                                    "nvdrv" | "nvdrv:a" | "nvdrv:s" | "nvdrv:t" => {
-                                        Some(ServiceKind::NvDrv)
-                                    }
+                                    "nvdrv" | "nvdrv:a" | "nvdrv:s" | "nvdrv:t" => Some(ServiceKind::NvDrv),
                                     "vi:u" | "vi:m" | "vi:s" => Some(ServiceKind::ViUser),
                                     "hid" => Some(ServiceKind::Hid),
                                     "appletOE" | "appletAE" => Some(ServiceKind::AppletOe),
+                                    "fsp-srv" => Some(ServiceKind::FspSrv),
+                                    "audren:u" => Some(ServiceKind::AudRen),
                                     _ => None,
                                 };
                                 match target {
@@ -161,6 +170,8 @@ impl HleKernel {
                         ServiceKind::ViUser => self.vi.handle_cmif(&req),
                         ServiceKind::Hid => self.hid.handle_cmif(&req),
                         ServiceKind::AppletOe => self.applet.handle_cmif(&req),
+                        ServiceKind::FspSrv => self.fsp.handle_cmif(&req),
+                        ServiceKind::AudRen => self.audren.handle_cmif(&req),
                     },
                 };
                 write_response(self.tls_buffer.as_mut_slice(), &resp);

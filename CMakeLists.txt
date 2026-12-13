@@ -12,6 +12,9 @@ add_library(switch_nce_core STATIC
     core/src/vk/maxwell_to_vk.cpp
     core/src/vk/vk_staging_buffer_pool.cpp
     core/src/vk/vk_scheduler.cpp
+    core/src/vk/vk_buffer_cache.cpp
+    core/src/vk/vk_texture_cache.cpp
+    core/src/vk/shader_recompiler_bridge.cpp
 )
 
 target_include_directories(switch_nce_core PUBLIC
@@ -23,4 +26,4 @@ target_compile_options(switch_nce_core PRIVATE -Wall -Wextra -Wpedantic)
 enable_testing()
 add_executable(test_core tests/test_core.cpp)
 target_link_libraries(test_core PRIVATE switch_nce_core pthread)
-add_test(NAME SNXMilestone1Tests COMMAND test_core)
+add_test(NAME SNXMilestone2Tests COMMAND test_core)

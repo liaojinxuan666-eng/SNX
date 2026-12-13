@@ -2,7 +2,9 @@
 //! - `nvdrv`     (/dev/nvmap, /dev/nvhost-as-gpu, /dev/nvhost-gpu) -> C++ Vulkan 1.3 GPFIFO
 //! - `vi:u`      (Display / Layer / BufferQueue)
 //! - `hid`       (0x40000 SharedMemory controller state)
-//! - `appletOE`  (Applet Manager lifecycle so games & homebrew don't hang at boot)
+//! - `appletOE`  (Applet Manager lifecycle)
+//! - `fsp-srv`   (File System Proxy minimal stub)
+//! - `audren:u`  (Audio Renderer sync stub to prevent boot deadlocks)
 
 use std::collections::BTreeMap;
 
@@ -97,23 +99,18 @@ pub struct ViDisplayState {
 
 impl ViDisplayState {
     pub fn new() -> Self {
-        Self {
-            display_id: 1,
-            layer_id: 1,
-            width: 1280,
-            height: 720,
-        }
+        Self { display_id: 1, layer_id: 1, width: 1280, height: 720 }
     }
 
     pub fn handle_cmif(&mut self, req: &CmifRequest<'_>) -> CmifResponse {
         let mut resp = CmifResponse::ok();
         match req.command_id {
-            1010 => resp.push_bytes(&self.display_id.to_le_bytes()), // OpenDisplay
+            1010 => resp.push_bytes(&self.display_id.to_le_bytes()),
             1102 => {
                 resp.push_bytes(&(self.width as u64).to_le_bytes());
                 resp.push_bytes(&(self.height as u64).to_le_bytes());
             }
-            2020 => resp.push_bytes(&self.layer_id.to_le_bytes()),   // OpenLayer
+            2020 => resp.push_bytes(&self.layer_id.to_le_bytes()),
             _ => {}
         }
         resp
@@ -121,7 +118,7 @@ impl ViDisplayState {
 }
 
 pub struct AppletManagerState {
-    pub focus_state: u8, // 1 = InFocus
+    pub focus_state: u8,
 }
 
 impl AppletManagerState {
@@ -132,9 +129,42 @@ impl AppletManagerState {
     pub fn handle_cmif(&mut self, req: &CmifRequest<'_>) -> CmifResponse {
         let mut resp = CmifResponse::ok();
         match req.command_id {
-            9 => resp.push_bytes(&[self.focus_state, 0, 0, 0]), // GetCurrentFocusState
-            60 => resp.push_bytes(&0u32.to_le_bytes()),         // GetOperationMode (0 = Handheld)
-            61 => resp.push_bytes(&0u32.to_le_bytes()),         // GetPerformanceMode
+            9  => resp.push_bytes(&[self.focus_state, 0, 0, 0]),
+            60 => resp.push_bytes(&0u32.to_le_bytes()),
+            61 => resp.push_bytes(&0u32.to_le_bytes()),
+            _  => {}
+        }
+        resp
+    }
+}
+
+pub struct FspSrvState;
+
+impl FspSrvState {
+    pub fn handle_cmif(&mut self, req: &CmifRequest<'_>) -> CmifResponse {
+        let mut resp = CmifResponse::ok();
+        match req.command_id {
+            1 => {} // SetCurrentProcess
+            _ => {}
+        }
+        resp
+    }
+}
+
+pub struct AudRenState {
+    pub sample_rate: u32,
+    pub voice_count: u32,
+}
+
+impl AudRenState {
+    pub fn new() -> Self {
+        Self { sample_rate: 48000, voice_count: 24 }
+    }
+
+    pub fn handle_cmif(&mut self, req: &CmifRequest<'_>) -> CmifResponse {
+        let mut resp = CmifResponse::ok();
+        match req.command_id {
+            1 => resp.push_bytes(&0x10000u64.to_le_bytes()), // GetWorkBufferSize
             _ => {}
         }
         resp
@@ -148,10 +178,7 @@ pub struct HidState {
 
 impl HidState {
     pub fn new() -> Self {
-        Self {
-            buttons_mask: 0,
-            shmem: HidSharedMemory::new(),
-        }
+        Self { buttons_mask: 0, shmem: HidSharedMemory::new() }
     }
 
     pub fn set_buttons(&mut self, mask: u64) {

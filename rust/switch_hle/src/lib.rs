@@ -1,10 +1,11 @@
-//! C FFI surface exposing the low-memory Rust HLE core (NSO0 + NRO0 + HID + Kernel) to iOS.
+//! C FFI surface exposing the low-memory Rust HLE core (NSO0 + NRO0 + PFS0 + HID + Kernel) to iOS.
 
 pub mod cmif;
 pub mod hid_shm;
 pub mod kernel;
 pub mod nro;
 pub mod nso;
+pub mod pfs0;
 pub mod services;
 
 use core::ffi::c_void;
@@ -39,17 +40,13 @@ pub unsafe extern "C" fn switch_hle_destroy(kernel: *mut HleKernel) {
 
 #[no_mangle]
 pub unsafe extern "C" fn switch_hle_tls_ptr(kernel: *mut HleKernel) -> *mut u8 {
-    if kernel.is_null() {
-        return core::ptr::null_mut();
-    }
+    if kernel.is_null() { return core::ptr::null_mut(); }
     (*kernel).tls_buffer.as_mut_ptr()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn switch_hle_hbl_config_ptr(kernel: *mut HleKernel) -> *const c_void {
-    if kernel.is_null() {
-        return core::ptr::null();
-    }
+    if kernel.is_null() { return core::ptr::null(); }
     (*kernel).hbl_config.as_ptr() as *const c_void
 }
 
@@ -77,31 +74,24 @@ pub unsafe extern "C" fn switch_hle_dispatch_svc(
     svc_id: u16,
     regs_x0_x7: *mut u64,
 ) {
-    if kernel.is_null() || regs_x0_x7.is_null() {
-        return;
-    }
+    if kernel.is_null() || regs_x0_x7.is_null() { return; }
     let regs = &mut *(regs_x0_x7 as *mut [u64; 8]);
     (*kernel).dispatch_svc(svc_id, regs);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn switch_hle_has_exited(kernel: *const HleKernel) -> u32 {
-    if kernel.is_null() {
-        return 1;
-    }
+    if kernel.is_null() { return 1; }
     if (*kernel).exited { 1 } else { 0 }
 }
 
-/// Probes either a Switch NSO0 or Homebrew NRO0 binary.
 #[no_mangle]
 pub unsafe extern "C" fn switch_hle_probe_binary(
     file_data: *const u8,
     file_size: usize,
     out_layout: *mut BinaryLayoutFfi,
 ) -> i32 {
-    if file_data.is_null() || out_layout.is_null() {
-        return -1;
-    }
+    if file_data.is_null() || out_layout.is_null() { return -1; }
     let slice = core::slice::from_raw_parts(file_data, file_size);
     if nro::is_nro(slice) {
         if let Ok(meta) = nro::parse_header(slice) {
@@ -147,9 +137,7 @@ pub unsafe extern "C" fn switch_hle_load_binary_into(
     dst_rw: *mut u8,
     dst_size: usize,
 ) -> i32 {
-    if file_data.is_null() || dst_rw.is_null() {
-        return -1;
-    }
+    if file_data.is_null() || dst_rw.is_null() { return -1; }
     let src = core::slice::from_raw_parts(file_data, file_size);
     let dst = core::slice::from_raw_parts_mut(dst_rw, dst_size);
     let res = if nro::is_nro(src) {

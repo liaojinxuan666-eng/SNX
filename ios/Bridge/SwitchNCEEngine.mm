@@ -5,6 +5,7 @@
 #include "switch_nce/nce_runtime.hpp"
 #include "switch_nce/vk_renderer.hpp"
 
+#include <cmath>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <unistd.h>
@@ -47,14 +48,36 @@ uint64_t CurrentResidentMemoryMB() {
     return 0;
 }
 
-NSString* LocateBundledVulkanIcd(NSString** outName) {
-    NSString *fwDir = [[NSBundle mainBundle] privateFrameworksPath];
+// Searches Documents/Drivers/ first (hot-loaded user drivers) then App/Frameworks/.
+NSString* LocateVulkanIcd(NSString** outName) {
+    NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString *> *candidates = @[
         @"libvulkan_kosmickrisp.dylib",
         @"libMoltenVK.dylib",
         @"libvulkan.1.dylib",
     ];
-    NSFileManager *fm = [NSFileManager defaultManager];
+
+    NSString *docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *driversDir = [docsDir stringByAppendingPathComponent:@"Drivers"];
+    if (driversDir) {
+        for (NSString *name in candidates) {
+            NSString *full = [driversDir stringByAppendingPathComponent:name];
+            if ([fm fileExistsAtPath:full]) {
+                if (outName) *outName = [NSString stringWithFormat:@"%@ (Drivers)", name];
+                return full;
+            }
+        }
+        // Also accept any custom *.dylib dropped into Documents/Drivers/
+        NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:driversDir error:nil];
+        for (NSString *f in files) {
+            if ([[f pathExtension].lowercaseString isEqualToString:@"dylib"]) {
+                if (outName) *outName = [NSString stringWithFormat:@"%@ (Drivers)", f];
+                return [driversDir stringByAppendingPathComponent:f];
+            }
+        }
+    }
+
+    NSString *fwDir = [[NSBundle mainBundle] privateFrameworksPath];
     for (NSString *name in candidates) {
         NSString *full = [fwDir stringByAppendingPathComponent:name];
         if ([fm fileExistsAtPath:full]) {
@@ -62,7 +85,7 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
             return full;
         }
     }
-    if (outName) *outName = @"None (Drop ICD into Frameworks/)";
+    if (outName) *outName = @"None (Tap + to import .dylib)";
     return @"";
 }
 
@@ -84,6 +107,8 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
     switch_nce::VulkanRenderer _renderer;
     switch_nce::GuestThread _guestThread;
     BOOL _running;
+    BOOL _smokeMode;
+    float _smokePhase;
     NSString *_gpuSummary;
 }
 
@@ -94,7 +119,7 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
         st.jitEnabled = (cs_flags & kCsDebugged) != 0;
     }
     NSString *icdName = nil;
-    st.vulkanIcdPath = LocateBundledVulkanIcd(&icdName);
+    st.vulkanIcdPath = LocateVulkanIcd(&icdName);
     st.vulkanIcdName = icdName ?: @"Unknown";
     st.residentMemoryMB = CurrentResidentMemoryMB();
     return st;
@@ -112,6 +137,51 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
     return _gpuSummary ?: @"Vulkan 1.3 (Not Initialized)";
 }
 
+- (BOOL)startVulkanSmokeTestWithMetalLayer:(CAMetalLayer *)layer
+                                     width:(uint32_t)width
+                                    height:(uint32_t)height
+                                     error:(NSError **)error {
+    [self shutdown];
+
+    NSString *icdName = nil;
+    NSString *icdPath = LocateVulkanIcd(&icdName);
+    if (icdPath.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"SwitchNCE" code:99
+                                     userInfo:@{NSLocalizedDescriptionKey: @"No Vulkan ICD found. Tap + to import libvulkan_kosmickrisp.dylib into Documents/Drivers/ or embed it in Frameworks/."}];
+        }
+        return NO;
+    }
+
+    switch_nce::VulkanRendererConfig vkCfg{};
+    vkCfg.icd_dylib_path = icdPath.UTF8String;
+    vkCfg.native_metal_layer = (__bridge void *)layer;
+    vkCfg.width = width;
+    vkCfg.height = height;
+    vkCfg.staging_ring_bytes = 16 * 1024 * 1024;
+    vkCfg.prefer_dynamic_rendering = true;
+    vkCfg.prefer_extended_dynamic_state = true;
+
+    std::string err;
+    if (!_renderer.Initialize(vkCfg, &err)) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"SwitchNCE" code:100
+                                     userInfo:@{NSLocalizedDescriptionKey: @(err.c_str())}];
+        }
+        return NO;
+    }
+
+    const auto &caps = _renderer.Caps();
+    _gpuSummary = [NSString stringWithFormat:@"%s (%s) • %s",
+        caps.device_name.c_str(),
+        switch_nce::vk::DeviceCapsProbe::VendorName(caps.icd_vendor),
+        caps.has_dynamic_rendering ? "Vk1.3 DynRender" : "RenderPass Fallback"];
+    _smokeMode = YES;
+    _smokePhase = 0.0f;
+    _running = YES;
+    return YES;
+}
+
 - (BOOL)bootGameAtPath:(NSString *)filePath
             metalLayer:(CAMetalLayer *)layer
                  width:(uint32_t)width
@@ -123,7 +193,7 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
     if (!fileData) return NO;
 
     NSString *icdName = nil;
-    NSString *icdPath = LocateBundledVulkanIcd(&icdName);
+    NSString *icdPath = LocateVulkanIcd(&icdName);
 
     switch_nce::VulkanRendererConfig vkCfg{};
     vkCfg.icd_dylib_path = icdPath.UTF8String;
@@ -192,7 +262,6 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
     _rustKernel = switch_hle_create();
     switch_hle_set_gpu_submit_cb(_rustKernel, &SwitchNceGpuSubmitTrampoline, &_renderer);
 
-    // Launch real ARM64 guest thread with Horizon / libnx Homebrew ABI
     switch_nce::GuestLaunchConfig launch{};
     launch.entry_rx_addr = _jit.RxBase() + layout.text_offset;
     launch.arg_x0 = layout.is_nro ? reinterpret_cast<uint64_t>(switch_hle_hbl_config_ptr(_rustKernel)) : 0;
@@ -214,6 +283,7 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
         switch_nce::vk::DeviceCapsProbe::VendorName(caps.icd_vendor),
         caps.has_dynamic_rendering ? "Vk1.3 DynRender" : "RenderPass Fallback",
         layout.is_nro ? "NRO0" : "NSO0"];
+    _smokeMode = NO;
     _running = YES;
     return YES;
 }
@@ -226,11 +296,20 @@ NSString* LocateBundledVulkanIcd(NSString** outName) {
 
 - (void)stepFrame {
     if (!_running) return;
-    _renderer.PresentFrame(0.06f, 0.08f, 0.14f, 1.0f);
+    if (_smokeMode) {
+        _smokePhase += 0.03f;
+        float r = 0.12f + 0.10f * std::sin(_smokePhase);
+        float g = 0.18f + 0.14f * std::sin(_smokePhase + 2.094f);
+        float b = 0.28f + 0.18f * std::sin(_smokePhase + 4.188f);
+        _renderer.PresentFrame(r, g, b, 1.0f);
+    } else {
+        _renderer.PresentFrame(0.06f, 0.08f, 0.14f, 1.0f);
+    }
 }
 
 - (void)shutdown {
     _running = NO;
+    _smokeMode = NO;
     _guestThread.StopAndJoin();
     _renderer.Shutdown();
     _jit.Release();

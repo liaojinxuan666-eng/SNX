@@ -3,12 +3,22 @@ import UniformTypeIdentifiers
 
 final class GameLibraryViewController: UIViewController, UITableViewDataSource, UITableViewDelegate, UIDocumentPickerDelegate {
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
+    private let statusContainer = UIView()
     private let statusBanner = UILabel()
     private var gameFiles: [URL] = []
 
+    private var documentsDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
     private var gamesDirectory: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir = docs.appendingPathComponent("Games", isDirectory: true)
+        let dir = documentsDirectory.appendingPathComponent("Games", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private var driversDirectory: URL {
+        let dir = documentsDirectory.appendingPathComponent("Drivers", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
@@ -18,11 +28,18 @@ final class GameLibraryViewController: UIViewController, UITableViewDataSource, 
         title = "SwitchNCE"
         view.backgroundColor = UIColor(red: 0.06, green: 0.06, blue: 0.08, alpha: 1.0)
 
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
+        let importBtn = UIBarButtonItem(
             barButtonSystemItem: .add,
             target: self,
-            action: #selector(importGameTapped)
+            action: #selector(importTapped)
         )
+        let smokeBtn = UIBarButtonItem(
+            title: "VkTest",
+            style: .plain,
+            target: self,
+            action: #selector(vulkanTestTapped)
+        )
+        navigationItem.rightBarButtonItems = [importBtn, smokeBtn]
 
         configureStatusBanner()
         configureTableView()
@@ -35,15 +52,26 @@ final class GameLibraryViewController: UIViewController, UITableViewDataSource, 
     }
 
     private func configureStatusBanner() {
+        statusContainer.translatesAutoresizingMaskIntoConstraints = false
+        statusContainer.backgroundColor = UIColor(red: 0.12, green: 0.13, blue: 0.17, alpha: 1.0)
+        statusContainer.layer.cornerRadius = 12
+        statusContainer.layer.masksToBounds = true
+        view.addSubview(statusContainer)
+
         statusBanner.translatesAutoresizingMaskIntoConstraints = false
         statusBanner.font = UIFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
         statusBanner.textColor = UIColor(white: 0.92, alpha: 1.0)
-        statusBanner.backgroundColor = UIColor(red: 0.12, green: 0.13, blue: 0.17, alpha: 1.0)
-        statusBanner.layer.cornerRadius = 10
-        statusBanner.layer.masksToBounds = true
         statusBanner.textAlignment = .center
-        statusBanner.numberOfLines = 2
-        view.addSubview(statusBanner)
+        statusBanner.numberOfLines = 0
+        statusBanner.lineBreakMode = .byWordWrapping
+        statusContainer.addSubview(statusBanner)
+
+        NSLayoutConstraint.activate([
+            statusBanner.topAnchor.constraint(equalTo: statusContainer.topAnchor, constant: 10),
+            statusBanner.bottomAnchor.constraint(equalTo: statusContainer.bottomAnchor, constant: -10),
+            statusBanner.leadingAnchor.constraint(equalTo: statusContainer.leadingAnchor, constant: 12),
+            statusBanner.trailingAnchor.constraint(equalTo: statusContainer.trailingAnchor, constant: -12),
+        ])
     }
 
     private func configureTableView() {
@@ -56,12 +84,11 @@ final class GameLibraryViewController: UIViewController, UITableViewDataSource, 
 
         let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            statusBanner.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
-            statusBanner.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 16),
-            statusBanner.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16),
-            statusBanner.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
+            statusContainer.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
+            statusContainer.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 16),
+            statusContainer.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16),
 
-            tableView.topAnchor.constraint(equalTo: statusBanner.bottomAnchor, constant: 8),
+            tableView.topAnchor.constraint(equalTo: statusContainer.bottomAnchor, constant: 8),
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -71,7 +98,7 @@ final class GameLibraryViewController: UIViewController, UITableViewDataSource, 
     private func refreshRuntimeStatus() {
         let st = SwitchNCEEngine.probeRuntimeEnvironment()
         let jitBadge = st.jitEnabled ? "JIT: ACTIVE" : "JIT: OFF (Enable via StikDebug/TrollStore)"
-        statusBanner.text = "\(jitBadge)\nVulkan ICD: \(st.vulkanIcdName) • RAM: \(st.residentMemoryMB) MB"
+        statusBanner.text = "\(jitBadge) • RAM: \(st.residentMemoryMB) MB\nVulkan ICD: \(st.vulkanIcdName)"
     }
 
     private func reloadLibrary() {
@@ -83,20 +110,29 @@ final class GameLibraryViewController: UIViewController, UITableViewDataSource, 
         tableView.reloadData()
     }
 
-    @objc private func importGameTapped() {
+    @objc private func importTapped() {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [UTType.data], asCopy: true)
         picker.delegate = self
         picker.allowsMultipleSelection = true
         present(picker, animated: true)
     }
 
+    @objc private func vulkanTestTapped() {
+        let emuVC = EmulatorViewController(gameURL: nil)
+        emuVC.modalPresentationStyle = .fullScreen
+        present(emuVC, animated: true)
+    }
+
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         let fm = FileManager.default
         for src in urls {
-            let dst = gamesDirectory.appendingPathComponent(src.lastPathComponent)
+            let ext = src.pathExtension.lowercased()
+            let targetDir = (ext == "dylib") ? driversDirectory : gamesDirectory
+            let dst = targetDir.appendingPathComponent(src.lastPathComponent)
             try? fm.removeItem(at: dst)
             try? fm.copyItem(at: src, to: dst)
         }
+        refreshRuntimeStatus()
         reloadLibrary()
     }
 
@@ -107,13 +143,15 @@ final class GameLibraryViewController: UIViewController, UITableViewDataSource, 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "GameCell", for: indexPath)
         cell.backgroundColor = UIColor(red: 0.11, green: 0.11, blue: 0.14, alpha: 1.0)
-        cell.textLabel?.textColor = .white
+        cell.textLabel?.numberOfLines = 0
+        cell.textLabel?.lineBreakMode = .byWordWrapping
         if gameFiles.isEmpty {
-            cell.textLabel?.text = "Tap + to import .nso / .nro binaries into Documents/Games"
-            cell.textLabel?.textColor = UIColor(white: 0.6, alpha: 1.0)
+            cell.textLabel?.text = "Tap + to import Switch games (.nro / .nso / .nsp) or a Vulkan ICD (.dylib)"
+            cell.textLabel?.textColor = UIColor(white: 0.62, alpha: 1.0)
             cell.accessoryType = .none
         } else {
             cell.textLabel?.text = gameFiles[indexPath.row].lastPathComponent
+            cell.textLabel?.textColor = .white
             cell.accessoryType = .disclosureIndicator
         }
         return cell
