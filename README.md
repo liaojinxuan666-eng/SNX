@@ -1,34 +1,32 @@
-# SwitchNCE-KosmicKrisp
+# SwitchNCE (iOS)
 
-Hybrid **Rust (low-memory HLE control plane) + C++20 (ARM64 NCE hot path & Vulkan 1.3 renderer)** Nintendo Switch emulator starter designed directly for **KosmicKrisp-iOS** (`libvulkan_kosmickrisp.dylib`).
+A native ARM64 Nintendo Switch emulator iOS app built with a **hybrid Rust + C++20 + Swift/UIKit** architecture and a **pluggable Vulkan 1.3 rendering backend** (compatible with `KosmicKrisp-iOS`, `MoltenVK`, or any `VK_EXT_metal_surface` ICD placed in `Frameworks/`).
 
-## Why This Split Saves RAM on iPhone
+## Project Structure
 
-- **Rust (`rust/switch_hle/` → `libswitch_hle.a`)**: Handles all non-hot-path Horizon OS subsystems with zero external crate dependencies, zero heap bloat in CMIF IPC, and `opt-level = "z"` + LTO + `panic = "abort"`:
-  - `nso.rs`: `NSO0` parser + zero-copy LZ4 block decompression straight into the RW JIT slice
-  - `cmif.rs`: Stack-buffered `SFCI`/`SFCO` IPC parser & serializer
-  - `kernel.rs`: Compact `BTreeMap` handle table + SVC dispatcher + `sm:` service broker
-  - `services.rs`: `nvdrv` (`/dev/nvmap`, `/dev/nvhost-as-gpu`, `/dev/nvhost-gpu`), `vi:u`, `hid`
-- **C++20 (`cpp/`)**: Keeps only the ultra-hot execution & graphics path:
-  - `nce_runtime.cpp`: iOS `vm_remap` RW/RX dual-mapping JIT + AArch64 in-place rewriter (`SVC`, `TPIDRRO_EL0`, `CNTFRQ_EL0`, `CNTPCT_EL0`) + branch-island trampolines
-  - `vk13_kosmic_renderer.cpp`: Pure **Vulkan 1.3** renderer modeled after Eden/Yuzu Android Vulkan + `KosmicKrisp-iOS` (`dlopen("libvulkan_kosmickrisp.dylib")` + `vk_icdGetInstanceProcAddr` + `VK_EXT_metal_surface` + Vulkan 1.3 Dynamic Rendering `vkCmdBeginRendering` + Pipeline Cache)
-- **iOS Host (`ios/SwitchNCEKosmicHost.mm`)**: Directly mirrors `KosmicKrisp-iOS-main/app/main.m`—binds `CAMetalLayer*` and `Frameworks/libvulkan_kosmickrisp.dylib`, boots `switch_hle`, rewrites the NSO0, and bridges `nvdrv` `SUBMIT_GPFIFO` directly into `Vk13KosmicRenderer`.
+- **`project.yml`** — XcodeGen specification generating `SwitchNCE.xcodeproj` (iOS 16+, ARM64, Swift 5.9, C++20, linking `libswitch_hle.a`).
+- **`ios/App/`** — Native UIKit iOS application:
+  - `GameLibraryViewController.swift`: Game browser, `UIDocumentPickerViewController` importer (`Documents/Games`), live `csops(CS_DEBUGGED)` JIT status & Vulkan ICD detector.
+  - `EmulatorViewController.swift`: Full-screen `CAMetalLayer` host view, `CADisplayLink` frame loop, FPS/RAM HUD, and `GCController` Bluetooth gamepad support.
+  - `VirtualControllerView.swift`: On-screen Switch Joy-Con / Pro Controller touch overlay wired to Rust `hid`.
+- **`ios/Bridge/`** — `SwitchNCEEngine.mm` ObjC++ bridge wiring Swift UIKit ↔ Rust `switch_hle` ↔ C++20 NCE JIT & Vulkan 1.3 renderer.
+- **`rust/switch_hle/`** — Zero-dependency, Jetsam-friendly Rust staticlib (`opt-level = "z"`, LTO, `panic = "abort"`) handling `NSO0`/LZ4 loading, stack-buffered CMIF IPC, Horizon OS kernel/SVCs, and `nvdrv`/`vi:u`/`hid` services.
+- **`core/`** — C++20 hot path:
+  - `nce_runtime.*`: iOS `vm_remap` RW/RX dual-mapping JIT + AArch64 in-place rewriter (`SVC`, `TPIDRRO_EL0`, `CNTFRQ_EL0`, `CNTPCT_EL0`).
+  - `vk_renderer.*` & `vk/*`: Eden-inspired Vulkan 1.3 renderer with `DeviceCapsProbe` (automatic iOS/Apple GPU quirk detection & EDS1/RenderPass compatibility fallbacks), `MasterSemaphore` (Timeline Semaphore), `CommandScheduler` (TBDR pass batching), `StateTracker` (64-bit dirty flags), `StagingBufferPool` (16 MiB tick-reclaimed ring), and `maxwell_to_vk`.
 
-## Build Instructions
+## Building the iOS App
 
-### 1. Build Rust HLE static library for iOS (ARM64)
-```bash
-cd rust/switch_hle
-cargo test
-cargo build --release --target aarch64-apple-ios
-```
-
-### 2. Build C++20 Hot Path & Run Host Tests
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure
-```
-
-### 3. Enable Real KosmicKrisp Vulkan 1.3 Headers on iOS
-Pass `-DSWITCH_NCE_WITH_VULKAN_HEADERS=ON -DSWITCH_NCE_LINK_RUST_HLE=ON` with your Vulkan-Headers include path, and bundle `Frameworks/libvulkan_kosmickrisp.dylib` from `KosmicKrisp-iOS`.
+1. **Build the Rust HLE static library**:
+   ```bash
+   cd rust/switch_hle
+   cargo test
+   cargo build --release --target aarch64-apple-ios
+   ```
+2. **Drop your chosen Vulkan 1.3 ICD library** (e.g. `libvulkan_kosmickrisp.dylib`) into `Frameworks/`.
+3. **Generate & build the Xcode project**:
+   ```bash
+   xcodegen generate
+   open SwitchNCE.xcodeproj
+   ```
+   Or trigger `.github/workflows/build-ios-ipa.yml` on GitHub Actions to produce a TrollStore/sideload-ready `SwitchNCE.ipa`.

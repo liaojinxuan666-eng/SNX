@@ -1,0 +1,57 @@
+name: SwitchNCE
+options:
+  bundleIdPrefix: com.switch_nce
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    CLANG_CXX_LANGUAGE_STANDARD: "c++20"
+    CLANG_CXX_LIBRARY: "libc++"
+    ENABLE_BITCODE: NO
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ARCHS: "arm64"
+    HEADER_SEARCH_PATHS:
+      - "$(SRCROOT)/core/include"
+      - "$(SRCROOT)/third_party/vulkan-headers/include"
+    LIBRARY_SEARCH_PATHS:
+      - "$(SRCROOT)/rust/switch_hle/target/aarch64-apple-ios/release"
+    OTHER_LDFLAGS:
+      - "-lswitch_hle"
+      - "-lc++"
+
+targets:
+  SwitchNCE:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: ios/App
+      - path: ios/Bridge
+      - path: core/src
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.switch_nce.ios
+        INFOPLIST_FILE: ios/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ios/Resources/SwitchNCE.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: ios/Bridge/SwitchNCE-Bridging-Header.h
+        GCC_PREPROCESSOR_DEFINITIONS:
+          - "$(inherited)"
+          - "SWITCH_NCE_WITH_VULKAN_HEADERS=1"
+    dependencies:
+      - sdk: UIKit.framework
+      - sdk: Foundation.framework
+      - sdk: QuartzCore.framework
+      - sdk: Metal.framework
+      - sdk: GameController.framework
+      - sdk: UniformTypeIdentifiers.framework
+    postBuildScripts:
+      - name: Embed Pluggable Vulkan ICD (KosmicKrisp / MoltenVK)
+        script: |
+          mkdir -p "${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}"
+          if [ -f "${SRCROOT}/Frameworks/libvulkan_kosmickrisp.dylib" ]; then
+            cp -f "${SRCROOT}/Frameworks/libvulkan_kosmickrisp.dylib" "${BUILT_PRODUCTS_DIR}/${FRAMEWORKS_FOLDER_PATH}/"
+          fi

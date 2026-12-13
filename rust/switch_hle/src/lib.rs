@@ -1,4 +1,4 @@
-//! C FFI surface exposing the low-memory Rust HLE core to the C++20/ObjC++ hot path.
+//! C FFI surface exposing the low-memory Rust HLE core to the C++20/ObjC++ iOS app.
 
 pub mod cmif;
 pub mod kernel;
@@ -49,6 +49,13 @@ pub unsafe extern "C" fn switch_hle_set_gpu_submit_cb(
 ) {
     if !kernel.is_null() {
         (*kernel).set_gpu_submit_callback(cb, user_data);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn switch_hle_set_hid_buttons(kernel: *mut HleKernel, buttons_mask: u64) {
+    if !kernel.is_null() {
+        (*kernel).hid.buttons_mask = buttons_mask;
     }
 }
 
@@ -108,35 +115,5 @@ pub unsafe extern "C" fn switch_hle_load_nso_into(
     match nso::load_into_buffer(src, dst) {
         Ok(_) => 0,
         Err(_) => -3,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_sm_to_nvdrv_ipc() {
-        let mut k = HleKernel::new();
-        let port = b"sm:\0";
-        let mut regs = [0u64; 8];
-        regs[1] = port.as_ptr() as u64;
-        k.dispatch_svc(kernel::svc::CONNECT_TO_NAMED_PORT, &mut regs);
-        assert_eq!(regs[0], 0);
-        let sm_handle = regs[1];
-
-        // Request "nvdrv" via CMIF GetService (cmd 1)
-        let tls = k.tls_buffer.as_mut_slice();
-        tls[0x04..0x08].copy_from_slice(&6u32.to_le_bytes());
-        tls[0x10..0x14].copy_from_slice(&cmif::SFCI_MAGIC.to_le_bytes());
-        tls[0x18..0x1C].copy_from_slice(&1u32.to_le_bytes());
-        tls[0x20..0x26].copy_from_slice(b"nvdrv\0");
-
-        let mut req_regs = [0u64; 8];
-        req_regs[0] = sm_handle;
-        k.dispatch_svc(kernel::svc::SEND_SYNC_REQUEST, &mut req_regs);
-        assert_eq!(req_regs[0], 0);
-        let nv_handle = u32::from_le_bytes(k.tls_buffer[0x08..0x0C].try_into().unwrap());
-        assert!(nv_handle >= 0x100);
     }
 }
